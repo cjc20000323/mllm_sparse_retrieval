@@ -196,6 +196,7 @@ class SparseViewProbe:
     def __init__(self, model, processor, model_args, data, task, first_view):
         from adaptive_view_encoding import AdaptiveEncoder
         probe_data = copy.deepcopy(data)
+        probe_data.view_prompt_type = None
         probe_data.sparse_length = probe_data.text_sparse_length = probe_data.image_sparse_length = PROBE_LENGTH
         self.encoder = AdaptiveEncoder(model, processor, model_args, probe_data, task, {"selected": [first_view]})
 

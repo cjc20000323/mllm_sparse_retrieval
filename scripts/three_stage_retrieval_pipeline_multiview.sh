@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PROJECT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$PROJECT"
+
+# Configuration: edit the defaults below or set the same variables when running the script.
+ACTION="${ACTION:-all}"                    # all / encode / index / prepare / search
+
+# Batch example: use these settings in place of the corresponding empty defaults.
+# DATASETS="${DATASETS-flickr coco webqa}"
+# MODEL_FAMILIES="${MODEL_FAMILIES-qwen25 qwen3}"
+# Datasets: flickr coco CUHK-PEDES ICFG-PEDES RSTPReid webqa remuq llava.
+# Families: qwen2 qwen25 qwen3 llava_llama llava_mistral.
+DATASETS="${DATASETS-}"
+MODEL_FAMILIES="${MODEL_FAMILIES-}"
+# Flickr/COCO batch directions: image, text, or both (the default with either list above set).
+IR_QUERY_TYPES="${IR_QUERY_TYPES-}"
+CHECKPOINT_ROOT="${CHECKPOINT_ROOT-}"
+# An empty CHECKPOINT_ROOT uses /root/gpufree-share/checkpoints in batch mode.
+# To override paths for a family, uncomment examples and use its uppercase suffix.
+# export MODEL_PATH_QWEN25="${MODEL_PATH_QWEN25-/path/to/retrieval-checkpoint}"
+# export RANKER_MODEL_PATH_QWEN25="${RANKER_MODEL_PATH_QWEN25-/path/to/ranker-checkpoint}"
+
+# A singular selector takes precedence over its list. QUERY_TYPE applies to Flickr/COCO in batch mode.
+DATASET="${DATASET-}"                     # Single-run default: flickr
+QUERY_TYPE="${QUERY_TYPE-}"               # image / text; empty uses the dataset's default
+MODEL_FAMILY="${MODEL_FAMILY-}"           # Select one family by alias
+MODEL_PATH="${MODEL_PATH-}"               # Local checkpoint for one model; single-run default: LLaVA-NeXT Mistral
+LLAVA_IMAGE_MODE="${LLAVA_IMAGE_MODE:-base}" # base / anyres for LLaVA-NeXT. Qwen uses native preprocessing.
+
+STOP_AFTER_STAGE2="${STOP_AFTER_STAGE2:-false}" # true: save Stage 1 and Stage 2 runs only
+RANKER_MODEL_PATH="${RANKER_MODEL_PATH-}"  # Global override; fallback is family ranker or retrieval model
+RERANK_TEMPLATE="${RERANK_TEMPLATE-}"     # empty: what_caption_generation
+# With the default template, empty uses modify_single for image-to-text and image-text-to-text, no otherwise.
+MODIFY_TYPE="${MODIFY_TYPE-}"             # no / modify_single
+RERANK_NUM="${RERANK_NUM:-20}"
+RERANK_BATCH_SIZE="${RERANK_BATCH_SIZE:-1}"
+
+if [[ "$ACTION" == index ]]; then
+    if [[ -z "${SPARSE_ROOT:-}" ]]; then
+        echo "Set SPARSE_ROOT to the Stage 1 directory printed by ACTION=encode." >&2
+        exit 2
+    fi
+    exec "${PYTHON_BIN:-python}" -B src/three_stage_retrieval_pipeline_multiview.py index \
+        --sparse-root "$SPARSE_ROOT" --threads "${SPARSE_THREADS:-16}" "$@"
+fi
+
+TBPR_TYPE="${TBPR_TYPE:-}"                 # TBPR only: type (default) or origin_type
+DATASET_SPLIT="${DATASET_SPLIT:-test}"
+DATA_ROOT="${DATA_ROOT:-/root/gpufree-share}"
+ARTIFACT_ROOT="${ARTIFACT_ROOT:-multiview_artifacts}"
+SELECTION_CACHE_ROOT="${SELECTION_CACHE_ROOT:-sparse_output}"
+OUTPUT_ROOT="${OUTPUT_ROOT:-three_stage_multiview_results}"
+
+STAGE1_METHOD="${STAGE1_METHOD:-dense}"     # dense / sparse
+STAGE1_DEPTH="${STAGE1_DEPTH:-200}"
+# aligned / maxsim / aligned_with_whole / maxsim_with_whole / mean_views / mean_views_with_whole
+STAGE2_SCORER="${STAGE2_SCORER:-aligned}"
+STAGE2_DEPTH="${STAGE2_DEPTH:-20}"
+VIEW_PROBABILITY_MASS_THRESHOLD="${VIEW_PROBABILITY_MASS_THRESHOLD:-0.95}"
+USE_VIEW_PMI="${USE_VIEW_PMI:-false}"
+USE_HIERARCHICAL_VIEWS="${USE_HIERARCHICAL_VIEWS:-true}"  # true: A-J; false: A-T
+case "${USE_HIERARCHICAL_VIEWS,,}" in
+    true|1|yes) pool_flag=--use-hierarchical-views ;;
+    false|0|no) pool_flag=--no-use-hierarchical-views ;;
+    *) echo "USE_HIERARCHICAL_VIEWS must be true or false." >&2; exit 2 ;;
+esac
+
+extra=()
+rerank=false
+case "${STOP_AFTER_STAGE2,,}" in
+    true|1|yes) extra+=(--stop-after-stage2) ;;
+    false|0|no)
+        if [[ "$ACTION" == all || "$ACTION" == search ]]; then
+            rerank=true
+            extra+=(--rerank-num "$RERANK_NUM" --rerank-batch-size "$RERANK_BATCH_SIZE")
+            if [[ -n "$RERANK_TEMPLATE" ]]; then
+                extra+=(--rerank-template "$RERANK_TEMPLATE")
+            fi
+            if [[ -n "$MODIFY_TYPE" ]]; then
+                extra+=(--modify-type "$MODIFY_TYPE")
+            fi
+        fi ;;
+    *) echo "STOP_AFTER_STAGE2 must be true or false." >&2; exit 2 ;;
+esac
+case "${USE_VIEW_PMI,,}" in
+    true|1|yes) extra+=(--view-selection-pmi) ;;
+    false|0|no) ;;
+    *) echo "USE_VIEW_PMI must be true or false." >&2; exit 2 ;;
+esac
+if [[ -n "${VIEW_PMI_PRIOR_PROMPT_MODE:-}" ]]; then
+    extra+=(--view-pmi-prior-prompt-mode "${VIEW_PMI_PRIOR_PROMPT_MODE,,}")
+fi
+if [[ -n "$TBPR_TYPE" ]]; then
+    extra+=(--tbpr-type "$TBPR_TYPE")
+fi
+if [[ -n "${VIEW_SELECTION_SPLIT:-}" ]]; then
+    extra+=(--view-selection-split "$VIEW_SELECTION_SPLIT")
+fi
+if [[ -n "${DTYPE:-}" ]]; then
+    extra+=(--dtype "$DTYPE")
+fi
+common_args=(
+    --dataset-split "$DATASET_SPLIT" --data-root "$DATA_ROOT"
+    --artifact-root "$ARTIFACT_ROOT" --selection-cache-root "$SELECTION_CACHE_ROOT" --output-root "$OUTPUT_ROOT"
+    --stage1-method "$STAGE1_METHOD" --stage1-depth "$STAGE1_DEPTH"
+    --stage2-scorer "$STAGE2_SCORER" --stage2-depth "$STAGE2_DEPTH"
+    --view-probability-mass-threshold "$VIEW_PROBABILITY_MASS_THRESHOLD" "$pool_flag"
+    --view-example-max-tokens "${VIEW_EXAMPLE_MAX_TOKENS:-16384}"
+    --retrieval-batch-size "${RETRIEVAL_BATCH_SIZE:-1}" --device "${DEVICE:-cuda}"
+    --llava-image-mode "$LLAVA_IMAGE_MODE"
+    --sparse-length "${SPARSE_LENGTH:-30}" --sparse-threads "${SPARSE_THREADS:-16}"
+    "${extra[@]}"
+)
+
+# Python supplies defaults for absent lists, so leave blank lists out of its environment.
+for selector in DATASETS MODEL_FAMILIES IR_QUERY_TYPES; do
+    if [[ ${!selector} =~ [^[:space:]] ]]; then
+        export "$selector"
+    else
+        unset "$selector"
+    fi
+done
+if [[ -n "${DATASETS-}${MODEL_FAMILIES-}${MODEL_FAMILY}${IR_QUERY_TYPES-}" ]]; then
+    export DATASET QUERY_TYPE MODEL_FAMILY MODEL_PATH CHECKPOINT_ROOT RANKER_MODEL_PATH
+    exec "${PYTHON_BIN:-python}" -B src/three_stage_retrieval_pipeline_multiview.py batch "$ACTION" \
+        "${common_args[@]}" "$@"
+fi
+
+DATASET="${DATASET:-flickr}"
+MODEL_PATH="${MODEL_PATH:-/root/gpufree-share/checkpoints/llava-hf-llava-v1.6-mistral-7b-hf}"
+single_args=(--dataset-name "$DATASET" --retrieval-model-name-or-path "$MODEL_PATH")
+if [[ -n "$QUERY_TYPE" ]]; then
+    single_args+=(--query-type "$QUERY_TYPE")
+fi
+if [[ "$rerank" == true ]]; then
+    single_args+=(--ranker-model-name-or-path "${RANKER_MODEL_PATH:-$MODEL_PATH}")
+fi
+exec "${PYTHON_BIN:-python}" -B src/three_stage_retrieval_pipeline_multiview.py "$ACTION" \
+    "${single_args[@]}" "${common_args[@]}" "$@"

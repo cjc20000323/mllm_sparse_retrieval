@@ -918,7 +918,10 @@ class Reranker:
         if is_native_qwen_model(getattr(self, 'model', None)) or any(name in model_args.model_name_or_path for name in ('Qwen2-VL-', 'Qwen2.5-VL-', 'Qwen3-VL-')):
             return rerank_template(self.processor, training_args.task_type, self.query_type,
                                    rerank_prompt_type, caption=True)
-        if 'llava-hf-llava-v1.6-mistral-7b-hf' in model_args.model_name_or_path:
+        config = getattr(getattr(self, 'model', None), 'config', None)
+        is_llava_mistral = (getattr(config, 'model_type', None) == 'llava_next'
+                            and getattr(getattr(config, 'text_config', None), 'model_type', None) == 'mistral')
+        if is_llava_mistral or 'llava-hf-llava-v1.6-mistral-7b-hf' in model_args.model_name_or_path:
             if training_args.task_type == 'tbpr':
                 if rerank_prompt_type == 'caption_generation':
                     rerank_prompt_template = person_retrieval_mistral_query_generation_paradigm_prompt

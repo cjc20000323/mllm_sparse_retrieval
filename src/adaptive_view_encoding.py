@@ -10,6 +10,7 @@ import adaptive_view_probability_mass as probability_mass
 import copy
 from contextlib import contextmanager
 import importlib
+import inspect
 import json
 from pathlib import Path
 import pickle
@@ -22,6 +23,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 import adaptive_views as views
+from adaptive_views import TBPR_PROMPT_5
 import adaptive_view_shuffle as option_shuffle
 import stc_sparse as stc
 import lens_sparse as lens
@@ -68,10 +70,46 @@ def load_model_identity(model_path, *, dtype, reps_loc="after_pad", min_pixels=0
     return views.model_identity(model_path, config, processor, dtype=dtype, lora=lora)
 
 
-def instructions(selected, record):
+_TBPR_CONTEXT_ASPECTS = frozenset({
+    "scene", "natural environment", "people", "objects", "spatial layout", "high-level semantics",
+    "environment, geographical locations, weather or places", "time", "written words and symbols",
+    "animals and plants", "environment and geographical locations", "group", "tools and equipment",
+})
+
+
+def _view_prompt_type(task, data):
+    if task == "tbpr" and getattr(data, "tbpr_type", None) == "type":
+        return getattr(data, "view_prompt_type", TBPR_PROMPT_5)
+    return None
+
+
+def _tbpr_prompt_5_aspect(aspect):
+    aspect = aspect.removesuffix(", between main people or objects")
+    subject, separator, examples = aspect.partition(", such as ")
+    if not separator:
+        subject, separator, examples = aspect.partition(", including ")
+
+    if subject == "main people or objects":
+        subject = "main person"
+    elif subject.startswith("reason why main people or objects "):
+        subject = subject.replace("main people or objects", "the person", 1)
+    elif subject not in _TBPR_CONTEXT_ASPECTS and not subject.endswith(" of person"):
+        subject = (subject.removesuffix(" of main people or objects")
+                   .removesuffix(" of people or objects").removesuffix(" of people")) + " of person"
+    return f"{subject}{separator}{examples.rstrip(',')}," if separator else subject
+
+
+def _view_aspects(selected, view_prompt_type):
+    if view_prompt_type == TBPR_PROMPT_5:
+        return [_tbpr_prompt_5_aspect(row["aspect"]) for row in selected]
+    return [row["aspect"] for row in selected]
+
+
+def instructions(selected, record, *, view_prompt_type=None):
     modality = "image and sentence" if record.get("image") is not None and record.get("text") else (
         "image" if record.get("image") is not None else "sentence")
-    return [f"Summary the {row['aspect']} in above {modality} in one word: " for row in selected]
+    aspects = _view_aspects(selected, view_prompt_type)
+    return [f"Summary the {aspect} in above {modality} in one word: " for aspect in aspects]
 
 
 def context_and_whole(record, task, data, family=None):
@@ -325,16 +363,22 @@ class AdaptiveEncoder:
         configure_processor(model.config, processor, data.reps_loc)
 
     def prepare(self, records):
+        view_prompt_type = _view_prompt_type(self.task, self.data)
         if full_prompt.enabled(self.model_args):
-            return full_prompt.prepare_packed(self.processor,self.family,records,self.data.dataset_name,
-                [[view["aspect"] for view in self.selected] for _ in records],
-                padding_side="left" if self.data.reps_loc=="after_pad" else "right")
+            aspects = _view_aspects(self.selected, view_prompt_type)
+            return full_prompt.prepare_packed(
+                self.processor, self.family, records, self.data.dataset_name,
+                [aspects for _ in records],
+                padding_side="left" if self.data.reps_loc == "after_pad" else "right",
+            )
         from qwen_vl_encoding import prepare_views, ViewBatch, read_image
         contexts, blocks = [], []
         for record in records:
             context, whole = context_and_whole(record, self.task, self.data, self.family)
             from freeret_prompt_constraints import augment
-            view_blocks = [whole] if self.single_view_repeat else [whole, *instructions(self.selected, record)]
+            view_blocks = [whole]
+            if not self.single_view_repeat:
+                view_blocks.extend(instructions(self.selected, record, view_prompt_type=view_prompt_type))
             row = [augment(block, self.model_args, self.data.dataset_name, record) for block in view_blocks]
             contexts.append(prompt_constraints.augment_context(context, self.model_args, self.data.dataset_name))
             blocks.append(row)
@@ -380,7 +424,23 @@ class AdaptiveEncoder:
     def _encode(self, records):
         import freeret_full_prompt as full_prompt
         if full_prompt.enabled(self.model_args):
-            return full_prompt.encode(self, records, [[view["aspect"] for view in self.selected] for _ in records])
+            aspects = _view_aspects(self.selected, _view_prompt_type(self.task, self.data))
+            return full_prompt.encode(self, records, [aspects for _ in records])
+        logits, hidden = self._forward_packed(records)
+        sparse = [torch.log1p(torch.relu(row[:1] if self.single_view_repeat else row[1:])) for row in logits]
+        dense = F.normalize(torch.stack([row[0] for row in hidden]), dim=-1)
+        return sparse, dense
+
+    @torch.inference_mode()
+    def encode_dense_views(self, records, *, normalize=True):
+        """Return one dense vector per selected aspect, in selection order."""
+        if full_prompt.enabled(self.model_args) or self.single_view_repeat or lens.enabled(self.model_args):
+            raise ValueError("Dense aspect encoding requires the standard isolated aspect prompts")
+        _, hidden = self._forward_packed(records, dense_only=True)
+        vectors = torch.stack([row[1:] for row in hidden]).float()
+        return F.normalize(vectors, dim=-1) if normalize else vectors
+
+    def _forward_packed(self, records, *, dense_only=False):
         from qwen_vl_encoding import forward_views
         batch = self.prepare(records)
         self.last_prompts = batch.prompts
@@ -401,18 +461,20 @@ class AdaptiveEncoder:
                     mask[row, 0, start:end, shared_end:start] = torch.finfo(dtype).min
             positions = padding.long().cumsum(-1) - 1
             positions.masked_fill_(~padding.bool(), 0)
-            output = self.model(**{**inputs, "attention_mask": mask, "position_ids": positions},
-                                use_cache=False, output_hidden_states=True, return_dict=True)
+            options = {"use_cache": False, "output_hidden_states": True, "return_dict": True}
+            if dense_only and "logits_to_keep" in inspect.signature(self.model.forward).parameters:
+                options["logits_to_keep"] = 1
+            output = self.model(**{**inputs, "attention_mask": mask, "position_ids": positions}, **options)
             logits, hidden = [], []
+            last_hidden = output.hidden_states[-1]
             for row, spans in enumerate(batch.spans):
                 # The boundary token is EOS; the representation immediately
                 # before it matches the existing LLaVA concat EOL definition.
-                ends = torch.tensor([end - 2 for _, end in spans], device=output.logits.device)
-                logits.append(output.logits[row, ends])
-                hidden.append(output.hidden_states[-1][row, ends.to(output.hidden_states[-1].device)])
-        sparse = [torch.log1p(torch.relu(row[:1] if self.single_view_repeat else row[1:])) for row in logits]
-        dense = F.normalize(torch.stack([row[0] for row in hidden]), dim=-1)
-        return sparse, dense
+                ends = torch.tensor([end - 2 for _, end in spans], device=last_hidden.device)
+                if not dense_only:
+                    logits.append(output.logits[row, ends.to(output.logits.device)])
+                hidden.append(last_hidden[row, ends])
+        return logits, hidden
 
 
 def sparse_vectors(encoder, records, logits):
@@ -484,6 +546,9 @@ def encoding_configuration(model_args, data, task, kind, identity, selection):
                          selection_modality=selection["selection_modality"],
                          selected=selection["selected"], views_fingerprint=selection["views_fingerprint"],
                          renderer=views.digest(renderers), encoding=fields)
+    view_prompt_type = _view_prompt_type(task, data)
+    if view_prompt_type is not None:
+        configuration["view_prompt_type"] = view_prompt_type
     if getattr(model_args, "single_view_repeat_selected_count", False):
         from single_view_repeat import configuration as repeat_configuration, FIELD
         configuration[FIELD] = repeat_configuration(model_args, data, task, selection, family=identity["family"])
@@ -510,6 +575,7 @@ def artifact_dirs(model_args, data, training, selection):
     from llava_resolution import artifact_dir
     from dense_representation import mode_path, enabled, original_path
     bases = base_dirs(model_args, data, training)
+    leaf = views.artifact_view_name(selection["views_fingerprint"], _view_prompt_type(training.task_type, data))
     if enabled(model_args):
         bases = [original_path(path) for path in bases]
         if full_prompt.enabled(model_args) and getattr(data,"llava_image_mode","anyres") == "base":
@@ -525,7 +591,7 @@ def artifact_dirs(model_args, data, training, selection):
             return path
         from single_view_repeat import mark_path
         return mark_path(path, repeat_config)
-    return [mode_path(artifact_dir(lens.mark_path(stc.mark_path(option_shuffle.mark_path(repeat_path(path / "adaptive_views" / selection["views_fingerprint"][:16]), selection.get(option_shuffle.FIELD)), stc_config), lens_config),
+    return [mode_path(artifact_dir(lens.mark_path(stc.mark_path(option_shuffle.mark_path(repeat_path(path / "adaptive_views" / leaf), selection.get(option_shuffle.FIELD)), stc_config), lens_config),
                                   getattr(data, "llava_image_mode", "anyres")), enabled(model_args), prompt_constraints.enabled(model_args), full_prompt.enabled(model_args))
             for path in bases]
 
@@ -933,6 +999,9 @@ def _query_encoding_settings(args, api, selection, *, eol_type, calculate_type, 
     probability_mass.validate_requested(selection, getattr(args, "view_probability_mass", None),
                                         getattr(args, "view_probability_mass_threshold", None))
     settings = api._qwen_encoding_settings(args, eol_type, calculate_type, sparse_manual)
+    view_prompt_type = _view_prompt_type(getattr(args, "task_type", None), args)
+    if view_prompt_type is not None:
+        settings["view_prompt_type"] = view_prompt_type
     if getattr(args, "single_view_repeat_selected_count", False):
         from single_view_repeat import selection_configuration, FIELD
         settings[FIELD] = selection_configuration(selection)

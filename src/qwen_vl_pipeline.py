@@ -78,19 +78,22 @@ def init_process():
     return rank, world, device
 
 
-def load_qwen_processor(model_path, *, min_pixels=0, max_pixels=0):
+def load_qwen_processor(model_path, *, min_pixels=0, max_pixels=0,
+                        local_files_only=False, expected_model_type=None):
     """Load/validate native conversation and image settings without GPU weights."""
     from transformers import AutoConfig, AutoProcessor
     if min(min_pixels, max_pixels) < 0 or (min_pixels and max_pixels and min_pixels > max_pixels):
         raise ValueError("Qwen pixel limits must be nonnegative and min_pixels must not exceed max_pixels")
-    config = AutoConfig.from_pretrained(model_path)
-    model_class(config)
+    config = AutoConfig.from_pretrained(model_path, local_files_only=local_files_only)
     family = model_family(config)
+    if expected_model_type is not None and family != expected_model_type:
+        raise ValueError(f"Expected Qwen model_type={expected_model_type!r}, got {family!r}")
+    model_class(config)
     if family == "qwen3_vl" and any("thinking" in str(value).lower() for value in (
             model_path, getattr(config, "_name_or_path", ""))):
         raise ValueError("Qwen3-VL retrieval supports Instruct checkpoints only; Thinking is unsupported")
     pixels = {name: value for name, value in (("min_pixels", min_pixels), ("max_pixels", max_pixels)) if value > 0}
-    processor = AutoProcessor.from_pretrained(model_path, **pixels)
+    processor = AutoProcessor.from_pretrained(model_path, local_files_only=local_files_only, **pixels)
     if family in {"qwen2_vl", "qwen3_vl"}:
         from types import SimpleNamespace
         configure_pixels(processor, SimpleNamespace(qwen_min_pixels=min_pixels, qwen_max_pixels=max_pixels))
@@ -101,11 +104,15 @@ def load_qwen_processor(model_path, *, min_pixels=0, max_pixels=0):
 
 
 def load_native_qwen(model_path, *, dtype, device_map=None, device=None, min_pixels=0,
-                     max_pixels=0, lora_model_path=None, config=None, processor=None):
+                     max_pixels=0, lora_model_path=None, config=None, processor=None,
+                     local_files_only=False):
     """Load a complete Qwen model; callers own devices and process groups."""
     if config is None or processor is None:
-        config, processor = load_qwen_processor(model_path, min_pixels=min_pixels, max_pixels=max_pixels)
-    kwargs = dict(config=config, torch_dtype=dtype, attn_implementation="sdpa", low_cpu_mem_usage=True)
+        config, processor = load_qwen_processor(
+            model_path, min_pixels=min_pixels, max_pixels=max_pixels, local_files_only=local_files_only,
+        )
+    kwargs = dict(config=config, torch_dtype=dtype, attn_implementation="sdpa", low_cpu_mem_usage=True,
+                  local_files_only=local_files_only)
     if device_map is not None:
         kwargs["device_map"] = device_map
     model = model_class(config).from_pretrained(model_path, **kwargs).eval()
@@ -113,7 +120,9 @@ def load_native_qwen(model_path, *, dtype, device_map=None, device=None, min_pix
         model = model.to(device)
     if lora_model_path:
         from peft import PeftModel
-        model = PeftModel.from_pretrained(model, lora_model_path).merge_and_unload().eval()
+        model = PeftModel.from_pretrained(
+            model, lora_model_path, local_files_only=local_files_only,
+        ).merge_and_unload().eval()
     return model, processor
 
 

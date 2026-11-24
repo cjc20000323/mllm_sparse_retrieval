@@ -294,12 +294,26 @@ def _collect_stage_timing(timer: StageTimer, context: DistributedContext) -> Opt
 
 def _write_metrics_csv(path: Path, rows: Iterable[Mapping[str, Any]], columns: Sequence[str]) -> None:
     """Publish a complete UTF-8 CSV table after the temporary write succeeds."""
-    temporary = path.with_suffix(".tmp.csv")
-    with temporary.open("w", encoding="utf-8-sig", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=columns)
-        writer.writeheader()
-        writer.writerows(rows)
-    temporary.replace(path)
+    from uuid import uuid4
+
+    temporary = path.with_name(f".metrics-{uuid4().hex[:12]}.tmp")
+    try:
+        with temporary.open("w", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=columns)
+            writer.writeheader()
+            writer.writerows(rows)
+        # Concurrent Windows replacements can briefly lock the destination.
+        for delay in (0.01, 0.02, 0.04, 0.08, 0.16):
+            try:
+                temporary.replace(path)
+                return
+            except PermissionError as error:
+                if getattr(error, "winerror", None) not in (5, 32, 33):
+                    raise
+                time.sleep(delay)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 class TimingReporter:
@@ -2182,6 +2196,18 @@ def evaluate_recall(
     return rows
 
 
+def write_recall_metrics_csv(
+    path: Path, rows: Iterable[Mapping[str, Any]], k_values: Sequence[int],
+) -> None:
+    """Write one row per stage, variant and category with numeric recall columns."""
+    columns = ("stage", "variant", "category", "query_count", "min_candidates", "max_candidates")
+    table = ({
+        **{key: row[key] for key in columns},
+        **{f"R@{k}": row["recall"][str(k)] for k in k_values},
+    } for row in rows)
+    _write_metrics_csv(path, table, [*columns, *(f"R@{k}" for k in k_values)])
+
+
 class RecallReporter:
     """Print and incrementally persist all completed stages on rank 0 only."""
 
@@ -2242,16 +2268,7 @@ class RecallReporter:
             json.dump(payload, handle, ensure_ascii=False, indent=2)
         json_temp.replace(json_path)
 
-        table = [{
-            **{key: row[key] for key in (
-                "stage", "variant", "category", "query_count",
-                "min_candidates", "max_candidates",
-            )},
-            **{f"R@{k}": row["recall"][str(k)] for k in self.evaluation.k_values},
-        } for row in self.rows]
-        _write_metrics_csv(self.output_dir / "recall_metrics.csv", table,
-                           ["stage", "variant", "category", "query_count", "min_candidates", "max_candidates",
-                            *[f"R@{k}" for k in self.evaluation.k_values]])
+        write_recall_metrics_csv(self.output_dir / "recall_metrics.csv", self.rows, self.evaluation.k_values)
 
 
 def _resolve_multimodal_image_paths(dataset: Any, task_type: str) -> None:

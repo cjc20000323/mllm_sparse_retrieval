@@ -49,6 +49,7 @@ SUPPORTED_VERSIONS = (VERSION, OVERLAP_VERSION, PMI_VERSION, PMI_OVERLAP_VERSION
 TOP_K = 5
 SELECTION_MODALITIES = ("text", "image", "both")
 MANIFEST = "adaptive_views_manifest.json"
+TBPR_PROMPT_5 = "tbpr_prompt_5"
 POOL_MODE_FIELD = "view_pool_mode"
 HIERARCHICAL_POOL = "hierarchical_v1"
 # Primary dimensions and their secondary dimensions, in the supplied table order.
@@ -1425,6 +1426,15 @@ def choose_views(model, processor, identity, dataset, source_split, texts, image
                       token_probability_callback=token_probability_callback)
     return choose(model, processor, identity, dataset, source_split, texts, images, options)
 
+
+
+def artifact_view_name(fingerprint, view_prompt_type=None):
+    name = fingerprint[:16]
+    if view_prompt_type is None:
+        return name
+    if view_prompt_type != TBPR_PROMPT_5:
+        raise ValueError(f"Unknown adaptive view prompt type: {view_prompt_type!r}")
+    return f"{name}_{view_prompt_type}"
 
 
 def artifact_root(path):
