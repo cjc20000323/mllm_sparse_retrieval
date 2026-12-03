@@ -157,7 +157,7 @@ lens_sparse_prepare || exit $?
     --dataset_split "${DATASET_SPLIT:-test}" --task_type "${TASK}" --encode_type "${ENCODE_TYPE:-${KIND}}" \
     --adaptive_data_root "${DATA_ROOT:-/root/autodl-tmp}" --output_dir "${OUTPUT_DIR:-./adaptive_encode_logs}" \
     --dense_output_dir "${DENSE_OUTPUT_ROOT:-./dense_output}" --sparse_output_dir "${SPARSE_OUTPUT_ROOT:-./sparse_output}" \
-    --eol_type disassembleeol_separate --calculate_type concat --sparse_manual false \
+    --eol_type disassembleeol_separate --calculate_type concat --view_position_mode "${VIEW_POSITION_MODE:-default}" --sparse_manual false \
     --prompt_type prompt_5 --random_view_seed 42 --reps_loc "${REPS_LOC:-after_pad}" \
     --per_device_batch_size "${PER_DEVICE_BATCH_SIZE:-1}" --sparse_length "${SPARSE_LENGTH:-40}" \
     --text_sparse_length "${TEXT_SPARSE_LENGTH:-${SPARSE_LENGTH:-40}}" --image_sparse_length "${IMAGE_SPARSE_LENGTH:-${SPARSE_LENGTH:-40}}" \

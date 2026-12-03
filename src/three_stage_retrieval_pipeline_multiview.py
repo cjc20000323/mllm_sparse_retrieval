@@ -18,6 +18,11 @@ from types import SimpleNamespace
 from typing import Any, Callable, cast, TypeVar
 
 import numpy as np
+from view_position_mode import (
+    DEFAULT_VIEW_POSITION_MODE,
+    TARGET_LLAVA_FAMILIES,
+    normalize_view_position_mode,
+)
 
 
 TASKS = {
@@ -73,6 +78,9 @@ def arguments(argv=None):
     parser.add_argument("--local_rank", "--local-rank", dest="local_rank", type=int, default=-1,
                         help=argparse.SUPPRESS)
     parser.add_argument("--device", default="cuda", help="PyTorch device, for example cuda:0 or cpu.")
+    parser.add_argument("--view-position-mode", "--view_position_mode", dest="view_position_mode",
+                        choices=("default", "restart_per_view"), default="default",
+                        help="LLaVA packed-view position encoding; default keeps cumulative positions")
     parser.add_argument("--dtype", choices=("float16", "bfloat16", "float32"))
     parser.add_argument("--llava-image-mode", choices=("anyres", "base"), default="anyres",
                         help="LLaVA-NeXT image mode. Qwen-VL uses its native processor.")
@@ -1025,6 +1033,9 @@ def retrieve(args, distributed_context=None) -> dict[str, Any] | None:
         lambda: select_views(args, model, processor, identity, prepare=will_prepare),
     )
     view_prompt_type = TBPR_PROMPT_5 if args.task_type == "tbpr" and args.tbpr_type == "type" else None
+    view_position_mode = normalize_view_position_mode(
+        getattr(args, "view_position_mode", DEFAULT_VIEW_POSITION_MODE)
+    )
     keep_raw = args.stage2_scorer in WHOLE_SCORERS
     pooled = args.stage2_scorer in MEAN_SCORERS
     world_size = context.world_size
@@ -1050,10 +1061,13 @@ def retrieve(args, distributed_context=None) -> dict[str, Any] | None:
             path, records, dimension, keep_raw=keep_raw, sparse=whole.sparse, world=world_size,
         ),
     )
-    aspect = AdaptiveEncoder(model, processor, SimpleNamespace(
+    aspect_model_args = SimpleNamespace(
         model_name_or_path=str(args.retrieval_model_name_or_path),
         eol_type="disassembleeol_separate", calculate_type="concat",
-    ), SimpleNamespace(
+    )
+    if view_position_mode != DEFAULT_VIEW_POSITION_MODE and family in TARGET_LLAVA_FAMILIES:
+        aspect_model_args.view_position_mode = view_position_mode
+    aspect = AdaptiveEncoder(model, processor, aspect_model_args, SimpleNamespace(
         dataset_name=args.dataset_name, sparse_manual=False, reps_loc="after_pad", tbpr_type=args.tbpr_type,
         view_prompt_type=view_prompt_type,
     ), args.task_type, selection)
@@ -1064,6 +1078,8 @@ def retrieve(args, distributed_context=None) -> dict[str, Any] | None:
     )
     if view_prompt_type is not None:
         aspect_config["view_prompt_type"] = view_prompt_type
+    if view_position_mode != DEFAULT_VIEW_POSITION_MODE and family in TARGET_LLAVA_FAMILIES:
+        aspect_config["view_position_mode"] = view_position_mode
     if pooled:
         aspect_config["representation"] = "raw_view_sum_fp32"
     stage2_path = distributed_artifact(
@@ -1101,6 +1117,8 @@ def retrieve(args, distributed_context=None) -> dict[str, Any] | None:
                     stage2_scorer=args.stage2_scorer, stage2_depth=args.stage2_depth,
                     device=args.device, retrieval_batch_size=args.retrieval_batch_size,
                     sparse_threads=args.sparse_threads if whole.sparse else None)
+    if view_position_mode != DEFAULT_VIEW_POSITION_MODE and family in TARGET_LLAVA_FAMILIES:
+        metadata["view_position_mode"] = view_position_mode
     if args.task_type == "tbpr":
         metadata["tbpr_type"] = args.tbpr_type
     if args.stop_after_stage2:

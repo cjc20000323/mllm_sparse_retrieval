@@ -28,6 +28,16 @@ DATASET_SPLIT=test
 ALPHA="${ALPHA:-0.9}"
 BETA="${BETA:-0.1}"
 USE_FIXED_ALPHA="${USE_FIXED_ALPHA:-false}"
+VIEW_POSITION_MODE="${VIEW_POSITION_MODE:-default}"
+VIEW_POSITION_SUFFIX=""
+case "${BASE_MODEL}" in
+    llava-hf-llama3-llava-next-8b-hf|llava-hf-llava-v1.6-mistral-7b-hf)
+        if [[ "${VIEW_POSITION_MODE,,}" == "restart_per_view" ]]; then VIEW_POSITION_SUFFIX="_viewpos_restart"; fi
+        ;;
+esac
+DENSE_OUTPUT_ROOT="${DENSE_OUTPUT_ROOT:-dense_output}${VIEW_POSITION_SUFFIX}"
+SPARSE_OUTPUT_ROOT="${SPARSE_OUTPUT_ROOT:-sparse_output}${VIEW_POSITION_SUFFIX}"
+OUTPUT_ROOT="${OUTPUT_ROOT:-./output}${VIEW_POSITION_SUFFIX}"
 USE_GENERATED_VALIDATION_DATA="${USE_GENERATED_VALIDATION_DATA:-false}"
 GENERATED_VALIDATION_DATA_ROOT="${GENERATED_VALIDATION_DATA_ROOT:-./generated_llava70b_data}"
 # Complete retrieval, then stop reranking once five >=5s rates after 20
@@ -74,9 +84,9 @@ deepspeed --num_gpus=$GPUS --num_nodes=$NUM_NODES src/rerank.py --use_freeret_de
     --dataset_name flickr \
     --dataset_split test \
     --fp16 \
-    --passage_reps dense_output/${BASE_MODEL}/${DATASET}/${TARGET_TYPE}/${FILTER}/${CALCULATE_TYPE}/${PROMPT_TYPE}/test/${EXPENDED_TOKENS}_${MANUAL}_${MANUAL_LENGTH}_${SPARSE_VALUE_TYPE}_${CLUSTER}_${REPS_LOC}_${EOL_TYPE}_${SPARSE_LOWER_OR_UPPER}_${USE_MEAN} \
-    --sparse_index sparse_output/${BASE_MODEL}/${DATASET}/${TARGET_TYPE}/${FILTER}/${CALCULATE_TYPE}/${PROMPT_TYPE}/test/${EXPENDED_TOKENS}_${MANUAL}_${MANUAL_LENGTH}_${SPARSE_VALUE_TYPE}_${CLUSTER}_${REPS_LOC}_${EOL_TYPE}_${SPARSE_LOWER_OR_UPPER}_${USE_MEAN} \
-    --output_dir ./output/${BASE_MODEL}/${DATASET}/${TARGET_TYPE}/${FILTER}/${CALCULATE_TYPE}/${PROMPT_TYPE}/test/${EXPENDED_TOKENS}_${MANUAL}_${MANUAL_LENGTH}_${SPARSE_VALUE_TYPE}_${CLUSTER}_${REPS_LOC}_${EOL_TYPE}_${SPARSE_LOWER_OR_UPPER}_${USE_MEAN}/result \
+    --passage_reps ${DENSE_OUTPUT_ROOT}/${BASE_MODEL}/${DATASET}/${TARGET_TYPE}/${FILTER}/${CALCULATE_TYPE}/${PROMPT_TYPE}/test/${EXPENDED_TOKENS}_${MANUAL}_${MANUAL_LENGTH}_${SPARSE_VALUE_TYPE}_${CLUSTER}_${REPS_LOC}_${EOL_TYPE}_${SPARSE_LOWER_OR_UPPER}_${USE_MEAN} \
+    --sparse_index ${SPARSE_OUTPUT_ROOT}/${BASE_MODEL}/${DATASET}/${TARGET_TYPE}/${FILTER}/${CALCULATE_TYPE}/${PROMPT_TYPE}/test/${EXPENDED_TOKENS}_${MANUAL}_${MANUAL_LENGTH}_${SPARSE_VALUE_TYPE}_${CLUSTER}_${REPS_LOC}_${EOL_TYPE}_${SPARSE_LOWER_OR_UPPER}_${USE_MEAN} \
+    --output_dir ${OUTPUT_ROOT}/${BASE_MODEL}/${DATASET}/${TARGET_TYPE}/${FILTER}/${CALCULATE_TYPE}/${PROMPT_TYPE}/test/${EXPENDED_TOKENS}_${MANUAL}_${MANUAL_LENGTH}_${SPARSE_VALUE_TYPE}_${CLUSTER}_${REPS_LOC}_${EOL_TYPE}_${SPARSE_LOWER_OR_UPPER}_${USE_MEAN}/result \
     --depth 1000 \
     --remove_query \
     --query_type image \
@@ -98,6 +108,7 @@ deepspeed --num_gpus=$GPUS --num_nodes=$NUM_NODES src/rerank.py --use_freeret_de
     --rerank_batch_size "${RERANK_BATCH_SIZE}" \
     --rerank_template "${RERANK_TEMPLATE}" \
     --modify_type "${MODIFY_TYPE}" \
+    --view_position_mode "${VIEW_POSITION_MODE:-default}" \
     "${PRIOR_CACHE_ARGS[@]}" \
     "${TIME_ESTIMATE_ARGS[@]}" \
     "${GENERATED_VALIDATION_ARGS[@]}"

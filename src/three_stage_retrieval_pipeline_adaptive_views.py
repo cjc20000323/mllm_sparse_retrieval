@@ -97,6 +97,7 @@ except ModuleNotFoundError as exc:
 Run = dict[str, dict[str, float]]
 
 from stage2_retrieval_mode import method as stage2_method, artifact_paths as stage2_artifact_paths, configure as configure_stage2_mode, output_path as stage2_output_path
+from view_position_mode import llava_family_from_path, normalize_view_position_mode
 
 STAGE1_METHODS = ("clip", "blip", "sparse_manual", "sparse_concat")
 STAGE2_EOL_TYPE = "disassembleeol_separate"
@@ -1277,6 +1278,9 @@ def _retrieval_namespaces(
         lora=bool(getattr(args, "retrieval_lora_model_path", None)),
         lora_model_path=getattr(args, "retrieval_lora_model_path", None),
     )
+    view_position_mode = normalize_view_position_mode(getattr(args, "view_position_mode", "default"))
+    if view_position_mode != "default" and llava_family_from_path(args.retrieval_model_name_or_path) is not None:
+        model_args.view_position_mode = view_position_mode
     if getattr(args, "single_view_repeat_selected_count", False):
         model_args.single_view_repeat_selected_count = True
     data_args = SimpleNamespace(
@@ -3619,6 +3623,9 @@ def _parser() -> argparse.ArgumentParser:
                         choices=(STAGE2_EOL_TYPE, "disassembleeol_separate_origin_text"),
                         default=STAGE2_EOL_TYPE,
                         help="Adaptive LLaVA IR can restrict text sparse weights to original-text tokens")
+    parser.add_argument("--view-position-mode", "--view_position_mode", dest="view_position_mode",
+                        choices=("default", "restart_per_view"), default="default",
+                        help="LLaVA packed-view position encoding; default keeps cumulative positions")
     parser.add_argument("--retrieval-device", default="auto")
     parser.add_argument("--retrieval-device-map", default="auto")
     parser.add_argument(

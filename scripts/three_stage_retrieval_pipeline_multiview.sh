@@ -144,6 +144,7 @@ fi
 common_args=(
     --dataset-split "$DATASET_SPLIT" --data-root "$DATA_ROOT"
     --artifact-root "$ARTIFACT_ROOT" --selection-cache-root "$SELECTION_CACHE_ROOT" --output-root "$OUTPUT_ROOT"
+    --view-position-mode "${VIEW_POSITION_MODE:-default}"
     --stage1-method "$STAGE1_METHOD" --stage1-depth "$STAGE1_DEPTH"
     --stage2-scorer "$STAGE2_SCORER" --stage2-depth "$STAGE2_DEPTH"
     --view-selection-mode "$VIEW_SELECTION_MODE"

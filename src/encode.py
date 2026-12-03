@@ -30,6 +30,7 @@ from transformers import LlavaProcessor, LlavaForConditionalGeneration, LlavaNex
     AutoProcessor
 
 from arguments import PromptRepsLLMDataArguments, ModelArguments
+from view_position_mode import llava_family_from_path, normalize_view_position_mode
 from arguments import TrainingArguments
 from dataset import CrossModalRetrievalDataset, ComposedTextImageRetrievalDataset, TextPersonRetrievalDataset, \
     Text2ImagetextRetrievalDataset, Imagetext2TextRetrievalDataset
@@ -870,6 +871,12 @@ def main():
                               sparse_diagnostics.PrompteolSparsePrintArguments))
 
     model_args, data_args, training_args, diagnostic_args = parser.parse_args_into_dataclasses()
+    view_position_mode = normalize_view_position_mode(model_args.view_position_mode)
+    if (view_position_mode != "default"
+            and llava_family_from_path(model_args.model_name_or_path) is not None):
+        suffix = "_viewpos_restart"
+        data_args.dense_output_dir = data_args.dense_output_dir.rstrip("/\\") + suffix
+        data_args.sparse_output_dir = data_args.sparse_output_dir.rstrip("/\\") + suffix
     if model_args.single_view_repeat_selected_count:
         raise ValueError("Selected-count repetition requires encode_adaptive_views.py with --adaptive_views")
     sparse_diagnostics.validate_configuration(model_args, data_args, training_args, diagnostic_args)

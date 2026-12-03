@@ -96,6 +96,7 @@ except ModuleNotFoundError as exc:
 Run = dict[str, dict[str, float]]
 
 from stage2_retrieval_mode import method as stage2_method, artifact_paths as stage2_artifact_paths, configure as configure_stage2_mode, output_path as stage2_output_path
+from view_position_mode import llava_family_from_path, normalize_view_position_mode
 
 STAGE1_METHODS = ("clip", "blip", "sparse_manual", "sparse_concat")
 STAGE2_EOL_TYPE = "disassembleeol_separate"
@@ -1253,6 +1254,9 @@ def _retrieval_namespaces(
         lora=bool(getattr(args, "retrieval_lora_model_path", None)),
         lora_model_path=getattr(args, "retrieval_lora_model_path", None),
     )
+    view_position_mode = normalize_view_position_mode(getattr(args, "view_position_mode", "default"))
+    if view_position_mode != "default" and llava_family_from_path(args.retrieval_model_name_or_path) is not None:
+        model_args.view_position_mode = view_position_mode
     data_args = SimpleNamespace(
         dataset_name=args.dataset_name,
         dataset_split=args.dataset_split,
@@ -3538,6 +3542,9 @@ def _parser() -> argparse.ArgumentParser:
 
     parser.add_argument("--stage2-method", "--stage2_method", choices=("hybrid", "dense"), default="hybrid",
                         help="Stage-2 scoring within Stage-1 candidates; dense skips sparse retrieval and fusion")
+    parser.add_argument("--view-position-mode", "--view_position_mode", dest="view_position_mode",
+                        choices=("default", "restart_per_view"), default="default",
+                        help="LLaVA packed-view position encoding; default keeps cumulative positions")
     parser.add_argument(
         "--stage2-run",
         help="Optional precomputed Stage-2 ranking for --stage2-method; skips online Stage-2 retrieval.",

@@ -23,6 +23,7 @@ from transformers import LlavaProcessor, LlavaForConditionalGeneration, LlavaNex
     AutoModel
 
 from arguments import PromptRepsLLMDataArguments, PromptRepsLLMSearchArguments, ModelArguments
+from view_position_mode import normalize_view_position_mode
 from arguments import TrainingArguments
 from dataset import CrossModalRetrievalDataset, ComposedTextImageRetrievalDataset, TextPersonRetrievalDataset, \
     Text2ImagetextRetrievalDataset, Imagetext2TextRetrievalDataset
@@ -177,6 +178,7 @@ def _run_rerank():
          TrainingArguments, RerankTimeEstimationArguments))
 
     model_args, data_args, search_args, training_args, time_estimate_args = parser.parse_args_into_dataclasses()
+    normalize_view_position_mode(model_args.view_position_mode)
     shared_five_views.validate_entry(model_args, data_args, training_args.task_type)
     dense_mode.prepare_entry(model_args, data_args, training_args, search_args)
     _freeret_templates = prompt_constraints.Templates(model_args, data_args, input_type=search_args.query_type if training_args.task_type == "ir" else "query")

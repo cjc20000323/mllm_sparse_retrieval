@@ -57,6 +57,10 @@ class ModelArguments(tevatron.retriever.arguments.ModelArguments):
     use_freeret_full_prompt: bool = field(default=False, metadata={"help": "Complete FreeRet prompts for dense and sparse, with perspectives in semantic rules; requires use_freeret_dense"})
     eol_type: str = field(default='prompteol')
     calculate_type: str = field(default='separate')
+    view_position_mode: str = field(default='default', metadata={
+        "choices": ["default", "restart_per_view"],
+        "help": "LLaVA packed-view position encoding: default keeps the existing cumulative positions; "
+                "restart_per_view restarts each view span at the shared command length."})
     dspy_model_path: str = field(default=model_path_prefix + f'checkpoints/Meta-Llama-3.1-8B-Instruct')
     # 当eol_type为all_disassembleeol时，稀疏特征和密集特征都用各方面prompt综合编码
     # 当eol_type为disassembleeol_concrete时，密集特征用原来的，稀疏特征由各方面选词，让后到原来的logit去找

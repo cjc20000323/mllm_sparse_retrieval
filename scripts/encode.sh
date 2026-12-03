@@ -11,6 +11,9 @@ case "${LLAVA_IMAGE_MODE}" in anyres|base) ;; *) echo "LLAVA_IMAGE_MODE must be 
 # prompt_shared_5: Flickr/COCO five views for IR/TBPR/fused; disassembleeol_separate + concat only.
 PROMPT_TYPE="${PROMPT_TYPE:-prompt_5}"
 DATASET_SPLIT="${DATASET_SPLIT:-test}"
+VIEW_POSITION_MODE="${VIEW_POSITION_MODE:-default}"
+DENSE_OUTPUT_ROOT="${DENSE_OUTPUT_ROOT:-./dense_output}"
+SPARSE_OUTPUT_ROOT="${SPARSE_OUTPUT_ROOT:-./sparse_output}"
 USE_GENERATED_VALIDATION_DATA="${USE_GENERATED_VALIDATION_DATA:-false}"
 GENERATED_VALIDATION_DATA_ROOT="${GENERATED_VALIDATION_DATA_ROOT:-./generated_llava70b_data}"
 
@@ -46,5 +49,8 @@ else
         --calculate_type concat \
         --prompt_type "${PROMPT_TYPE}" \
         --sparse_length 40 \
+        --view_position_mode "${VIEW_POSITION_MODE:-default}" \
+        --dense_output_dir "${DENSE_OUTPUT_ROOT}" \
+        --sparse_output_dir "${SPARSE_OUTPUT_ROOT}" \
         "${GENERATED_VALIDATION_ARGS[@]}"
 fi

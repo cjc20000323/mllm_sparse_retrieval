@@ -202,6 +202,15 @@ BASE_MODEL="${BASE_MODEL:-llava-hf-llava-v1.6-mistral-7b-hf}"
 ARTIFACT_MODEL_NAME="${ARTIFACT_MODEL_NAME:-${BASE_MODEL##*/}}"
 RETRIEVAL_MODEL_PATH="${RETRIEVAL_MODEL_PATH:-./checkpoints/${BASE_MODEL}}"
 RANKER_MODEL_PATH="${RANKER_MODEL_PATH:-${RETRIEVAL_MODEL_PATH}}"
+VIEW_POSITION_MODE="${VIEW_POSITION_MODE:-default}"
+VIEW_POSITION_SUFFIX=""
+case "${BASE_MODEL##*/}" in
+    llava-hf-llama3-llava-next-8b-hf|llava-hf-llava-v1.6-mistral-7b-hf)
+        if [[ "${VIEW_POSITION_MODE,,}" == "restart_per_view" ]]; then
+            VIEW_POSITION_SUFFIX="_viewpos_restart"
+        fi
+        ;;
+esac
 
 STAGE1_DEPTH="${STAGE1_DEPTH:-1000}"
 
@@ -284,8 +293,8 @@ if [[ "${TASK_TYPE}" == "tbpr" ]]; then
     INDEX_PREFIX+="/${TBPR_TYPE}"
 fi
 INDEX_RELATIVE_PATH="${INDEX_PREFIX}/${EXPERIMENT_LEAF}"
-STAGE2_DENSE_INDEX="${STAGE2_DENSE_INDEX:-dense_output/${INDEX_RELATIVE_PATH}}"
-STAGE2_SPARSE_INDEX="${STAGE2_SPARSE_INDEX:-sparse_output/${INDEX_RELATIVE_PATH}}"
+STAGE2_DENSE_INDEX="${STAGE2_DENSE_INDEX:-dense_output${VIEW_POSITION_SUFFIX}/${INDEX_RELATIVE_PATH}}"
+STAGE2_SPARSE_INDEX="${STAGE2_SPARSE_INDEX:-sparse_output${VIEW_POSITION_SUFFIX}/${INDEX_RELATIVE_PATH}}"
 # Both stages use the same query encoder settings. A different Stage-1 index
 # must still have been built with those sparse_concat settings.
 STAGE1_SPARSE_INDEX="${STAGE1_SPARSE_INDEX:-${STAGE2_SPARSE_INDEX}}"
@@ -296,6 +305,7 @@ fi
 HAS_EXPLICIT_OUTPUT=false
 if [[ -n "${OUTPUT_DIR:-}" ]]; then HAS_EXPLICIT_OUTPUT=true; fi
 OUTPUT_DIR="${OUTPUT_DIR:-$(stage2_mode_path "./three_stage_results/${ARTIFACT_MODEL_NAME}/${DATASET}/${DIRECTION_LABEL}/${DATASET_SPLIT}/${OUTPUT_VARIANT}")}"
+if [[ "${HAS_EXPLICIT_OUTPUT}" == false ]]; then OUTPUT_DIR+="${VIEW_POSITION_SUFFIX}"; fi
 if [[ "${HAS_EXPLICIT_OUTPUT}" == false ]]; then OUTPUT_DIR+="${ALPHA_OUTPUT_SUFFIX}"; fi
 if [[ "${HAS_EXPLICIT_OUTPUT}" == false && ( "${RETRIEVAL_LLAVA_IMAGE_MODE}" == base || "${RANKER_LLAVA_IMAGE_MODE}" == base ) ]]; then
     OUTPUT_DIR+="_retrieval_${RETRIEVAL_LLAVA_IMAGE_MODE}_ranker_${RANKER_LLAVA_IMAGE_MODE}"
@@ -339,7 +349,7 @@ COMMAND=(
     "${DEEPSPEED_BIN}"
     --num_gpus "${GPUS}"
     --num_nodes "${NUM_NODES}"
-    src/three_stage_retrieval_pipeline.py --stage2-method "${STAGE2_METHOD}" --use_freeret_dense "${USE_FREERET_DENSE}" --use_freeret_prompt_constraints "${USE_FREERET_PROMPT_CONSTRAINTS}" --use_freeret_full_prompt "${USE_FREERET_FULL_PROMPT}"
+    src/three_stage_retrieval_pipeline.py --stage2-method "${STAGE2_METHOD}" --view-position-mode "${VIEW_POSITION_MODE:-default}" --use_freeret_dense "${USE_FREERET_DENSE}" --use_freeret_prompt_constraints "${USE_FREERET_PROMPT_CONSTRAINTS}" --use_freeret_full_prompt "${USE_FREERET_FULL_PROMPT}"
     --dataset-name "${DATASET}"
     --dataset-split "${DATASET_SPLIT}"
     --task-type "${TASK_TYPE}"

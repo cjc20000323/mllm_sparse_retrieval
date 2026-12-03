@@ -50,6 +50,57 @@ from template import text_prompt, text_prompt_no_special_llava_v1_5, text_prompt
     retrieval_disassemble_corpus_prompts_llava_it2t_retrieval_for_concat, RANDOM_VIEW_PROMPT_TYPE, \
     build_random_view_prompts
 import torch.nn.functional as F
+from view_position_mode import (
+    DEFAULT_VIEW_POSITION_MODE,
+    RESTART_VIEW_POSITION_MODE,
+    normalize_view_position_mode,
+    restart_span_positions,
+)
+
+
+def _view_position_family(encoder, model_args):
+    config = getattr(encoder, "config", None)
+    text_config = getattr(config, "text_config", None)
+    if getattr(config, "model_type", None) == "llava_next":
+        text_type = getattr(text_config, "model_type", None)
+        if text_type == "llama":
+            return "llava_llama"
+        if text_type == "mistral":
+            return "llava_mistral"
+    path = str(getattr(model_args, "model_name_or_path", ""))
+    if "llava-hf-llama3-llava-next-8b-hf" in path:
+        return "llava_llama"
+    if "llava-hf-llava-v1.6-mistral-7b-hf" in path:
+        return "llava_mistral"
+    return None
+
+
+def _restart_view_position_ids(input_ids, attention_mask, begin_id, end_id, block_count, encoder, model_args):
+    mode = normalize_view_position_mode(
+        getattr(model_args, "view_position_mode", DEFAULT_VIEW_POSITION_MODE)
+    )
+    if mode != RESTART_VIEW_POSITION_MODE or block_count <= 0:
+        return None
+    if _view_position_family(encoder, model_args) is None:
+        return None
+    positions = attention_mask.long().cumsum(-1) - 1
+    positions.masked_fill_(~attention_mask.bool(), 0)
+    spans = []
+    for row in range(input_ids.shape[0]):
+        begins = torch.where(input_ids[row] == begin_id)[0]
+        ends = torch.where(input_ids[row] == end_id)[0]
+        if begins.numel() < block_count or ends.numel() < block_count:
+            raise ValueError(
+                "Packed LLaVA views are missing their start/end delimiters; "
+                "cannot restart view positions."
+            )
+        row_begins = begins[-block_count:]
+        row_ends = ends[-block_count:]
+        spans.append([
+            (int(begin), int(end) + 1)
+            for begin, end in zip(row_begins.tolist(), row_ends.tolist())
+        ])
+    return restart_span_positions(positions, spans)
 
 
 class MLLMRetrievalModel(nn.Module):
@@ -1594,7 +1645,13 @@ class MLLMRetrievalModel(nn.Module):
                 edit_causal_mask, min_dtype
             )
 
+            position_ids = _restart_view_position_ids(
+                text_inputs['input_ids'], text_inputs['attention_mask'],
+                begin_of_text_id, end_of_text_id, len(begin_col_list), self.encoder, model_args,
+            )
             text_inputs['attention_mask'] = causal_mask
+            if position_ids is not None:
+                text_inputs['position_ids'] = position_ids
             output = self.encoder(**text_inputs, output_hidden_states=True, return_dict=True)
             end_col_list = (torch.tensor(end_col_list) - 1).to(device)
             batch_size = text_inputs['input_ids'].shape[0]
@@ -1744,7 +1801,13 @@ class MLLMRetrievalModel(nn.Module):
                 edit_causal_mask, min_dtype
             )
 
+            position_ids = _restart_view_position_ids(
+                input['input_ids'], input['attention_mask'],
+                begin_of_text_id, end_of_text_id, len(begin_col_list), self.encoder, model_args,
+            )
             input['attention_mask'] = causal_mask
+            if position_ids is not None:
+                input['position_ids'] = position_ids
             output = self.encoder(**input, output_hidden_states=True, return_dict=True, use_cache=True)
             # 这里对应原文的log+relu操作
             end_col_list = (torch.tensor(end_col_list) - 1).to(device)
@@ -3114,7 +3177,13 @@ class MLLMRetrievalModel(nn.Module):
                 edit_causal_mask, min_dtype
             )
 
+            position_ids = _restart_view_position_ids(
+                text_inputs['input_ids'], text_inputs['attention_mask'],
+                begin_of_text_id, end_of_text_id, len(begin_col_list), self.encoder, model_args,
+            )
             text_inputs['attention_mask'] = causal_mask
+            if position_ids is not None:
+                text_inputs['position_ids'] = position_ids
             '''
             with open(f'tensor_values_{dist.get_rank()}.txt', 'w') as f:
                 for mask in causal_mask:
@@ -3287,7 +3356,13 @@ class MLLMRetrievalModel(nn.Module):
                 edit_causal_mask, min_dtype
             )
 
+            position_ids = _restart_view_position_ids(
+                input['input_ids'], input['attention_mask'],
+                begin_of_text_id, end_of_text_id, len(begin_col_list), self.encoder, model_args,
+            )
             input['attention_mask'] = causal_mask
+            if position_ids is not None:
+                input['position_ids'] = position_ids
 
             output = self.encoder(**input, output_hidden_states=True, return_dict=True, use_cache=True)
             # 这里对应原文的log+relu操作
@@ -3413,7 +3488,13 @@ class MLLMRetrievalModel(nn.Module):
                 edit_causal_mask, min_dtype
             )
 
+            position_ids = _restart_view_position_ids(
+                text_inputs['input_ids'], text_inputs['attention_mask'],
+                begin_of_text_id, end_of_text_id, len(begin_col_list), self.encoder, model_args,
+            )
             text_inputs['attention_mask'] = causal_mask
+            if position_ids is not None:
+                text_inputs['position_ids'] = position_ids
             '''
             with open(f'tensor_values_{dist.get_rank()}.txt', 'w') as f:
                 for mask in causal_mask:
@@ -3530,7 +3611,13 @@ class MLLMRetrievalModel(nn.Module):
                 edit_causal_mask, min_dtype
             )
 
+            position_ids = _restart_view_position_ids(
+                input['input_ids'], input['attention_mask'],
+                begin_of_text_id, end_of_text_id, len(begin_col_list), self.encoder, model_args,
+            )
             input['attention_mask'] = causal_mask
+            if position_ids is not None:
+                input['position_ids'] = position_ids
 
             output = self.encoder(**input, output_hidden_states=True, return_dict=True, use_cache=True)
             # 这里对应原文的log+relu操作
@@ -3666,7 +3753,13 @@ class MLLMRetrievalModel(nn.Module):
                 edit_causal_mask, min_dtype
             )
 
+            position_ids = _restart_view_position_ids(
+                text_inputs['input_ids'], text_inputs['attention_mask'],
+                begin_of_text_id, end_of_text_id, len(begin_col_list), self.encoder, model_args,
+            )
             text_inputs['attention_mask'] = causal_mask
+            if position_ids is not None:
+                text_inputs['position_ids'] = position_ids
             '''
             with open(f'tensor_values_{dist.get_rank()}.txt', 'w') as f:
                 for mask in causal_mask:
@@ -3783,7 +3876,13 @@ class MLLMRetrievalModel(nn.Module):
                 edit_causal_mask, min_dtype
             )
 
+            position_ids = _restart_view_position_ids(
+                input['input_ids'], input['attention_mask'],
+                begin_of_text_id, end_of_text_id, len(begin_col_list), self.encoder, model_args,
+            )
             input['attention_mask'] = causal_mask
+            if position_ids is not None:
+                input['position_ids'] = position_ids
 
             output = self.encoder(**input, output_hidden_states=True, return_dict=True, use_cache=True)
             # 这里对应原文的log+relu操作

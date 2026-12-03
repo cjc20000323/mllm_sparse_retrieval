@@ -27,6 +27,14 @@ from adaptive_views import TBPR_PROMPT_5
 import adaptive_view_shuffle as option_shuffle
 import stc_sparse as stc
 import lens_sparse as lens
+from view_position_mode import (
+    DEFAULT_VIEW_POSITION_MODE,
+    RESTART_VIEW_POSITION_MODE,
+    TARGET_LLAVA_FAMILIES,
+    llava_family_from_path,
+    normalize_view_position_mode,
+    restart_span_positions,
+)
 
 
 ADAPTIVE_EOL_TYPES = ("disassembleeol_separate", "disassembleeol_separate_origin_text")
@@ -461,6 +469,11 @@ class AdaptiveEncoder:
                     mask[row, 0, start:end, shared_end:start] = torch.finfo(dtype).min
             positions = padding.long().cumsum(-1) - 1
             positions.masked_fill_(~padding.bool(), 0)
+            mode = normalize_view_position_mode(
+                getattr(self.model_args, "view_position_mode", DEFAULT_VIEW_POSITION_MODE)
+            )
+            if mode == RESTART_VIEW_POSITION_MODE and self.family in TARGET_LLAVA_FAMILIES:
+                positions = restart_span_positions(positions, batch.spans)
             options = {"use_cache": False, "output_hidden_states": True, "return_dict": True}
             if dense_only and "logits_to_keep" in inspect.signature(self.model.forward).parameters:
                 options["logits_to_keep"] = 1
@@ -546,6 +559,11 @@ def encoding_configuration(model_args, data, task, kind, identity, selection):
                          selection_modality=selection["selection_modality"],
                          selected=selection["selected"], views_fingerprint=selection["views_fingerprint"],
                          renderer=views.digest(renderers), encoding=fields)
+    view_position_mode = normalize_view_position_mode(
+        getattr(model_args, "view_position_mode", DEFAULT_VIEW_POSITION_MODE)
+    )
+    if view_position_mode != DEFAULT_VIEW_POSITION_MODE and identity.get("family") in TARGET_LLAVA_FAMILIES:
+        configuration["view_position_mode"] = view_position_mode
     view_prompt_type = _view_prompt_type(task, data)
     if view_prompt_type is not None:
         configuration["view_prompt_type"] = view_prompt_type
@@ -576,6 +594,12 @@ def artifact_dirs(model_args, data, training, selection):
     from dense_representation import mode_path, enabled, original_path
     bases = base_dirs(model_args, data, training)
     leaf = views.artifact_view_name(selection["views_fingerprint"], _view_prompt_type(training.task_type, data))
+    view_position_mode = normalize_view_position_mode(
+        getattr(model_args, "view_position_mode", DEFAULT_VIEW_POSITION_MODE)
+    )
+    if (view_position_mode != DEFAULT_VIEW_POSITION_MODE
+            and llava_family_from_path(getattr(model_args, "model_name_or_path", None)) is not None):
+        leaf += "_viewpos_restart"
     if enabled(model_args):
         bases = [original_path(path) for path in bases]
         if full_prompt.enabled(model_args) and getattr(data,"llava_image_mode","anyres") == "base":
@@ -609,6 +633,12 @@ def make_args(model_args, data, training, options):
     args = api._parser().parse_args(["--dataset-name", data.dataset_name, "--task-type", task, "--query-type", query])
     args.adaptive_views = True
     args.retrieval_eol_type = model_args.eol_type
+    view_position_mode = normalize_view_position_mode(
+        getattr(model_args, "view_position_mode", DEFAULT_VIEW_POSITION_MODE)
+    )
+    if (view_position_mode != DEFAULT_VIEW_POSITION_MODE
+            and llava_family_from_path(getattr(model_args, "model_name_or_path", None)) is not None):
+        args.view_position_mode = view_position_mode
     args.single_view_repeat_selected_count = getattr(model_args, "single_view_repeat_selected_count", False)
     stc.copy_options(model_args, args, dtype=getattr(model_args, "stc_dtype", "float16"))
     lens.copy_options(model_args, args, dtype=getattr(model_args, "lens_dtype", "float16"), data=data)
@@ -999,6 +1029,12 @@ def _query_encoding_settings(args, api, selection, *, eol_type, calculate_type, 
     probability_mass.validate_requested(selection, getattr(args, "view_probability_mass", None),
                                         getattr(args, "view_probability_mass_threshold", None))
     settings = api._qwen_encoding_settings(args, eol_type, calculate_type, sparse_manual)
+    view_position_mode = normalize_view_position_mode(
+        getattr(args, "view_position_mode", DEFAULT_VIEW_POSITION_MODE)
+    )
+    if (view_position_mode != DEFAULT_VIEW_POSITION_MODE
+            and llava_family_from_path(getattr(args, "retrieval_model_name_or_path", None)) is not None):
+        settings["view_position_mode"] = view_position_mode
     view_prompt_type = _view_prompt_type(getattr(args, "task_type", None), args)
     if view_prompt_type is not None:
         settings["view_prompt_type"] = view_prompt_type

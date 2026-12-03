@@ -4,8 +4,17 @@ USE_FREERET_FULL_PROMPT="${USE_FREERET_FULL_PROMPT-false}"  # Complete FreeRet d
 USE_FREERET_PROMPT_CONSTRAINTS="${USE_FREERET_PROMPT_CONSTRAINTS-false}"  # Prepend FreeRet constraints to all representation views
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/freeret_dense_mode.sh" || exit $?
 
-OUTPUT_DIR=sparse_output
 MODEL=llava-hf-llava-v1.6-mistral-7b-hf
+VIEW_POSITION_MODE="${VIEW_POSITION_MODE:-default}"
+VIEW_POSITION_SUFFIX=""
+case "${MODEL##*/}" in
+    llava-hf-llama3-llava-next-8b-hf|llava-hf-llava-v1.6-mistral-7b-hf)
+        if [[ "${VIEW_POSITION_MODE,,}" == "restart_per_view" ]]; then
+            VIEW_POSITION_SUFFIX="_viewpos_restart"
+        fi
+        ;;
+esac
+OUTPUT_DIR="${OUTPUT_DIR:-sparse_output}${VIEW_POSITION_SUFFIX}"
 DATASET=flickr
 MODAL=text
 FILTER=no_filter
