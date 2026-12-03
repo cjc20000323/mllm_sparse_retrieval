@@ -9,11 +9,13 @@ import json
 import os
 from pathlib import Path
 import pickle
+import shutil
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import mkdtemp, TemporaryDirectory
 from time import perf_counter
 from types import SimpleNamespace
+from typing import Any, Callable, cast, TypeVar
 
 import numpy as np
 
@@ -32,6 +34,9 @@ MEAN_SCORERS = ("mean_views", MEAN_WITH_WHOLE)
 VIEW_SCORERS_WITH_WHOLE = {"aligned_with_whole": "aligned", "maxsim_with_whole": "maxsim"}
 WHOLE_SCORERS = (MEAN_WITH_WHOLE, *VIEW_SCORERS_WITH_WHOLE)
 RETRIEVAL_ACTIONS = ("encode", "prepare", "search", "all")
+VIEW_SELECTION_MODES = ("probability_mass", "all")
+ALL_VIEWS_STRATEGY = "all_hierarchical_views"
+ResultT = TypeVar("ResultT")
 
 
 def arguments(argv=None):
@@ -65,6 +70,8 @@ def arguments(argv=None):
     parser.add_argument("--data-root", type=Path, required=True)
     parser.add_argument("--retrieval-model-name-or-path", type=Path, required=True)
     parser.add_argument("--ranker-model-name-or-path", type=Path)
+    parser.add_argument("--local_rank", "--local-rank", dest="local_rank", type=int, default=-1,
+                        help=argparse.SUPPRESS)
     parser.add_argument("--device", default="cuda", help="PyTorch device, for example cuda:0 or cpu.")
     parser.add_argument("--dtype", choices=("float16", "bfloat16", "float32"))
     parser.add_argument("--llava-image-mode", choices=("anyres", "base"), default="anyres",
@@ -81,6 +88,9 @@ def arguments(argv=None):
                         "Mean modes average raw vectors before L2 normalization.")
     parser.add_argument("--stage2-depth", default=20, type=int)
     parser.add_argument("--view-probability-mass-threshold", default=0.95, type=float)
+    parser.add_argument("--view-selection-mode", choices=VIEW_SELECTION_MODES, default="probability_mass",
+                        help="probability_mass selects a cumulative-probability prefix; "
+                             "all encodes all ten hierarchical A-J views")
     parser.add_argument("--view-selection-pmi", action=argparse.BooleanOptionalAction, default=False,
                         help="Correct view probabilities with the no-example prior before cumulative selection.")
     parser.add_argument("--view-pmi-prior-prompt-mode", choices=("false", "instruction_only"), default="false",
@@ -105,6 +115,8 @@ def arguments(argv=None):
         parser.error("Require 0 < --rerank-num <= --stage2-depth.")
     if not 0 <= args.view_probability_mass_threshold <= 1:
         parser.error("--view-probability-mass-threshold must be in [0, 1].")
+    if args.view_selection_mode == "all" and not args.use_hierarchical_views:
+        parser.error("--view-selection-mode all requires --use-hierarchical-views.")
     if args.view_pmi_prior_prompt_mode == "instruction_only" and not args.view_selection_pmi:
         parser.error("--view-pmi-prior-prompt-mode instruction_only requires --view-selection-pmi.")
     if args.view_example_max_tokens < 0 or min(
@@ -197,18 +209,76 @@ def batch_jobs(argv, env=None):
     return jobs
 
 
-def run_batch(argv):
-    jobs = batch_jobs(argv)
+def batch_worker_command(env, job_argv):
+    """Build one sequential batch worker using all requested GPUs."""
+    try:
+        gpus = int(env.get("GPUS", "1"))
+        nodes = int(env.get("NUM_NODES", "1"))
+        master_port = int(env.get("MASTER_PORT", "29501"))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("GPUS, NUM_NODES and MASTER_PORT must be integers") from exc
+    if gpus < 1 or nodes < 1 or not 1 <= master_port <= 65535:
+        raise ValueError("Require positive GPUS/NUM_NODES and a valid MASTER_PORT")
     script = str(Path(__file__).resolve())
+    if gpus == 1:
+        return [sys.executable, "-B", script, *job_argv]
+    deepspeed = str(env.get("DEEPSPEED_BIN", "deepspeed"))
+    if shutil.which(deepspeed) is None and not Path(deepspeed).is_file():
+        raise ValueError(f"DeepSpeed executable not found: {deepspeed}")
+    return [
+        deepspeed,
+        f"--num_gpus={gpus}",
+        f"--num_nodes={nodes}",
+        f"--master_port={master_port}",
+        script,
+        *job_argv,
+    ]
+
+
+def run_batch(argv, env=None):
+    env = os.environ if env is None else env
+    jobs = batch_jobs(argv, env)
+    try:
+        gpus = int(env.get("GPUS", "1"))
+        nodes = int(env.get("NUM_NODES", "1"))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("GPUS and NUM_NODES must be integers") from exc
+    if gpus < 1 or nodes < 1:
+        raise ValueError("GPUS and NUM_NODES must be positive")
+
+    print(
+        f"Multiview batch: jobs={len(jobs)} gpus_per_job={gpus} "
+        f"nodes={nodes}; jobs run sequentially",
+        flush=True,
+    )
+
     for number, (family, args, job_argv) in enumerate(jobs, 1):
-        label = f"{family} {args.dataset_name} query={args.query_type} model={args.retrieval_model_name_or_path}"
-        if args.action in ("all", "search") and not args.stop_after_stage2:
-            label += f" rerank={args.rerank_template} modify_type={args.modify_type}"
-        print(f"Multiview batch [{number}/{len(jobs)}] {label}", flush=True)
-        status = subprocess.run([sys.executable, "-B", script, *job_argv]).returncode
+        label = (
+            f"{family} {args.dataset_name} query={args.query_type} "
+            f"model={Path(args.retrieval_model_name_or_path).name}"
+        )
+        child_env = env.copy()
+        child_env["PYTHONDONTWRITEBYTECODE"] = "1"
+        for name in (
+            "WORLD_SIZE", "RANK", "LOCAL_RANK", "LOCAL_WORLD_SIZE",
+            "MASTER_ADDR", "MASTER_PORT",
+        ):
+            child_env.pop(name, None)
+        command = batch_worker_command(env, job_argv)
+        print(
+            f"Multiview batch start [{number}/{len(jobs)}] {label} gpus={gpus}",
+            flush=True,
+        )
+        status = subprocess.run(command, env=child_env).returncode
         if status:
-            print(f"Multiview batch job failed (exit {status}): {label}", file=sys.stderr)
+            print(
+                f"Multiview batch failed (exit {status}) [{number}/{len(jobs)}] {label}",
+                file=sys.stderr,
+                flush=True,
+            )
             return status if status > 0 else 128 - status
+        print(f"Multiview batch done [{number}/{len(jobs)}] {label}", flush=True)
+    print(f"Multiview batch completed: {len(jobs)}/{len(jobs)}", flush=True)
     return 0
 
 
@@ -338,6 +408,50 @@ def artifact(path, config, *, prepare, build):
     return path
 
 
+def distributed_artifact(context, path, config, *, prepare, build, finalize):
+    """Build corpus shards on every rank, then publish one shared artifact."""
+    from adaptive_views import atomic_json
+
+    if not context.is_distributed:
+        return artifact(
+            path,
+            config,
+            prepare=prepare,
+            build=lambda work: (build(work), finalize(work)),
+        )
+    if _main_process_result(context, lambda: path.exists()):
+        if json.loads((path / "manifest.json").read_text(encoding="utf-8")) != config:
+            raise ValueError(f"Corpus artifact configuration mismatch: {path}")
+        return path
+    if not prepare:
+        raise FileNotFoundError(f"Missing corpus artifact {path}. Run encode, prepare or all first.")
+
+    def make_staging():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return str(Path(mkdtemp(prefix=f".{path.name}-", dir=path.parent)))
+
+    staging = Path(_main_process_result(context, make_staging))
+    try:
+        _collective_local_result(context, lambda: build(staging))
+
+        def publish():
+            finalize(staging)
+            atomic_json(staging / "manifest.json", config)
+            try:
+                staging.rename(path)
+            except OSError:
+                if not path.is_dir():
+                    raise
+
+        _main_process_result(context, publish)
+    except Exception:
+        _main_process_result(context, lambda: shutil.rmtree(staging, ignore_errors=True))
+        raise
+    if json.loads((path / "manifest.json").read_text(encoding="utf-8")) != config:
+        raise ValueError(f"Corpus artifact configuration mismatch: {path}")
+    return path
+
+
 def write_ids(path, records):
     (path / "ids.json").write_text(json.dumps([record["id"] for record in records], ensure_ascii=False), encoding="utf-8")
 
@@ -354,12 +468,21 @@ def encode_stage1_batch(encoder, batch, dimension, *, keep_raw):
     return values, raw
 
 
-def build_stage1(path, encoder, records, dimension, *, keep_raw=False):
+def record_shard(records, rank, world):
+    if world <= 1:
+        return records, 0, 0
+    start = len(records) * rank // world
+    end = len(records) * (rank + 1) // world
+    return records[start:end], start, end
+
+
+def build_stage1(path, encoder, records, dimension, *, keep_raw=False, rank=0, world=1):
     from tqdm import tqdm
 
     size = encoder.args.retrieval_batch_size
+    raw_name = f"whole_raw_rank{rank:04d}.npy" if world > 1 else "whole_raw.npy"
     raw_vectors = np.lib.format.open_memmap(
-        path / "whole_raw.npy", mode="w+", dtype=np.float32, shape=(len(records), dimension),
+        path / raw_name, mode="w+", dtype=np.float32, shape=(len(records), dimension),
     ) if keep_raw else None
     offset = 0
 
@@ -374,8 +497,10 @@ def build_stage1(path, encoder, records, dimension, *, keep_raw=False):
     try:
         with tqdm(total=len(records), desc="Encode Stage 1 corpus", unit="item") as progress:
             if encoder.sparse:
-                (path / "collection").mkdir()
-                with (path / "collection" / "corpus_0.jsonl").open("w", encoding="utf-8") as stream:
+                # Distributed workers share one staging directory; the first rank creates it.
+                (path / "collection").mkdir(exist_ok=True)
+                sparse_name = f"corpus_{rank:04d}.jsonl" if world > 1 else "corpus_0.jsonl"
+                with (path / "collection" / sparse_name).open("w", encoding="utf-8") as stream:
                     for batch in batches(records, size):
                         for record, vector in zip(batch, encode(batch), strict=True):
                             stream.write(json.dumps(dict(id=record["id"], contents="", vector=vector), ensure_ascii=False) + "\n")
@@ -386,13 +511,57 @@ def build_stage1(path, encoder, records, dimension, *, keep_raw=False):
                     for batch in batches(shard, size):
                         vectors.append(encode(batch))
                         progress.update(len(batch))
-                    with (path / f"corpus_{index:08}.pkl").open("wb") as stream:
+                    filename = (
+                        f"corpus_rank{rank:04d}_part{index:08}.pkl"
+                        if world > 1 else f"corpus_{index:08}.pkl"
+                    )
+                    with (path / filename).open("wb") as stream:
                         pickle.dump((np.concatenate(vectors), [record["id"] for record in shard]), stream)
         if raw_vectors is not None:
             raw_vectors.flush()
-            write_ids(path, records)
     finally:
         del raw_vectors
+
+
+def finalize_stage1(path, records, dimension, *, keep_raw=False, sparse=False, world=1):
+    if sparse and world > 1:
+        shards = sorted((path / "collection").glob("corpus_*.jsonl"))
+        if len(shards) != world:
+            raise ValueError(f"Expected {world} Stage 1 sparse shards, found {len(shards)}")
+        merged = path / "collection" / "corpus_0.jsonl"
+        staging = path / "collection" / "corpus_merged.jsonl"
+        with staging.open("wb") as output:
+            for shard in shards:
+                with shard.open("rb") as source:
+                    shutil.copyfileobj(source, output)
+        staging.replace(merged)
+        for shard in shards:
+            if shard != merged:
+                shard.unlink(missing_ok=True)
+    if keep_raw:
+        if world == 1:
+            write_ids(path, records)
+            return
+        vectors = np.lib.format.open_memmap(
+            path / "whole_raw.npy", mode="w+", dtype=np.float32,
+            shape=(len(records), dimension),
+        )
+        try:
+            for rank in range(world):
+                start = len(records) * rank // world
+                end = len(records) * (rank + 1) // world
+                shard_name = f"whole_raw_rank{rank:04d}.npy"
+                shard = np.load(path / shard_name, mmap_mode="r", allow_pickle=False)
+                if shard.shape != (end - start, dimension):
+                    raise ValueError(f"Invalid Stage 1 raw shard shape for rank {rank}: {shard.shape}")
+                vectors[start:end] = shard
+                del shard
+            vectors.flush()
+        finally:
+            del vectors
+        for rank in range(world):
+            (path / f"whole_raw_rank{rank:04d}.npy").unlink(missing_ok=True)
+        write_ids(path, records)
 
 
 def is_sparse_encoding(config):
@@ -452,13 +621,14 @@ def encode_stage2_batch(encoder, batch, dimension, *, pooled):
     return checked_vectors(encoder.encode_dense_views(batch).cpu().numpy(), shape)
 
 
-def build_stage2(path, encoder, records, dimension, batch_size, *, pooled=False):
+def build_stage2(path, encoder, records, dimension, batch_size, *, pooled=False, rank=0, world=1):
     from tqdm import tqdm
 
     if pooled:
-        filename, dtype, shape = "view_sums.npy", np.float32, (len(records), dimension)
+        base_filename, dtype, shape = "view_sums", np.float32, (len(records), dimension)
     else:
-        filename, dtype, shape = "views.npy", np.float16, (len(records), len(encoder.selected), dimension)
+        base_filename, dtype, shape = "views", np.float16, (len(records), len(encoder.selected), dimension)
+    filename = f"{base_filename}_rank{rank:04d}.npy" if world > 1 else f"{base_filename}.npy"
     vectors = np.lib.format.open_memmap(path / filename, mode="w+", dtype=dtype, shape=shape)
     offset = 0
     parts = batches(records, batch_size)
@@ -469,10 +639,66 @@ def build_stage2(path, encoder, records, dimension, batch_size, *, pooled=False)
         vectors.flush()
     finally:
         del vectors
+
+
+def finalize_stage2(path, records, dimension, pooled, view_count, world):
+    if world == 1:
+        write_ids(path, records)
+        return
+    base_filename = "view_sums" if pooled else "views"
+    dtype = np.float32 if pooled else np.float16
+    row_shape = (dimension,) if pooled else (view_count, dimension)
+    vectors = np.lib.format.open_memmap(
+        path / f"{base_filename}.npy", mode="w+", dtype=dtype,
+        shape=(len(records), *row_shape),
+    )
+    try:
+        for rank in range(world):
+            start = len(records) * rank // world
+            end = len(records) * (rank + 1) // world
+            shard_path = path / f"{base_filename}_rank{rank:04d}.npy"
+            shard = np.load(shard_path, mmap_mode="r", allow_pickle=False)
+            if shard.shape != (end - start, *row_shape):
+                raise ValueError(f"Invalid Stage 2 shard shape for rank {rank}: {shard.shape}")
+            vectors[start:end] = shard
+            del shard
+        vectors.flush()
+    finally:
+        del vectors
+    for rank in range(world):
+        (path / f"{base_filename}_rank{rank:04d}.npy").unlink(missing_ok=True)
     write_ids(path, records)
 
 
+def all_hierarchical_views_selection():
+    """Build the static ten-view selection used by the all-views mode."""
+    import adaptive_views as views
+
+    pool_mode = views.HIERARCHICAL_POOL
+    pool = views.view_pool(pool_mode)
+    selected = [dict(label=row["label"], aspect=row["aspect"]) for row in pool]
+    expected_labels = list("ABCDEFGHIJ")
+    if ([row["label"] for row in selected] != expected_labels or len(selected) != 10):
+        raise ValueError("All-views mode requires the ten hierarchical A-J perspectives")
+    mode = views.resolve_modality(None)
+    selection = views.add_pool_mode(dict(
+        selection_strategy=ALL_VIEWS_STRATEGY,
+        selection_modality=mode,
+        selected_count=len(selected),
+        pool=pool,
+        selected=selected,
+    ), pool_mode)
+    selection["views_fingerprint"] = views.views_fingerprint(selected, mode, pool_mode=pool_mode)
+    selection["fingerprint"] = views.digest(selection)
+    return selection
+
+
 def select_views(args, model, processor, identity, *, prepare):
+    if args.view_selection_mode == "all":
+        selection = all_hierarchical_views_selection()
+        print(f"View selection mode: all ({selection['selected_count']} hierarchical A-J views)", flush=True)
+        return selection
+
     import adaptive_views as views
     from adaptive_view_encoding import source_pools
     from adaptive_view_probability_mass import ProbabilityMassStrategy
@@ -519,6 +745,60 @@ def select_views(args, model, processor, identity, *, prepare):
     )
     views.atomic_json(path, selection)
     return selection
+
+
+def _main_process_result(context, action: Callable[[], ResultT]) -> ResultT:
+    """Run a shared preparation action once and broadcast its result or error."""
+    if not context.is_distributed:
+        return action()
+    import torch.distributed as dist
+
+    packet: list[dict[str, Any]] = [{}]
+    if context.is_main:
+        try:
+            packet[0] = {"result": action(), "error": None}
+        except Exception as exc:
+            packet[0] = {"result": None, "error": f"{type(exc).__name__}: {exc}"}
+    dist.broadcast_object_list(packet, src=0)
+    payload = packet[0]
+    if payload.get("error") is not None:
+        raise RuntimeError(f"Rank-0 preparation failed: {payload['error']}")
+    return payload["result"]
+
+
+def _collective_local_result(context, action: Callable[[], ResultT]) -> ResultT:
+    """Keep ranks synchronized when one rank-local stage raises an exception."""
+    result, failure = None, None
+    try:
+        result = action()
+    except Exception as exc:
+        failure = f"{type(exc).__name__}: {exc}"
+    if not context.is_distributed:
+        if failure is not None:
+            raise RuntimeError(failure)
+        return result
+    import torch.distributed as dist
+
+    failures = cast(list[str | None], [None for _ in range(context.world_size)])
+    dist.all_gather_object(failures, failure)
+    errors = [error for error in failures if error is not None]
+    if errors:
+        raise RuntimeError(f"Rank-local stage failed: {errors[0]}")
+    return result
+
+
+def _query_shard(queries, context):
+    return queries[context.rank::context.world_size]
+
+
+def _max_stage_seconds(seconds, context):
+    if not context.is_distributed:
+        return seconds
+    import torch.distributed as dist
+
+    values = cast(list[float | None], [None for _ in range(context.world_size)])
+    dist.all_gather_object(values, float(seconds))
+    return max(value for value in values if value is not None)
 
 
 def recall_stage1(args, path, encoder, queries, corpus_ids, dimension, *, keep_raw=False):
@@ -648,14 +928,14 @@ def rank_stage2(args, stage1, path, encoder, queries, corpus_ids, dimension, *,
     return rankings
 
 
-def load_encoder(args):
+def load_encoder(args, *, local_rank=-1):
     import torch
     from adaptive_views import family_of
     from adaptive_view_encoding import configure_processor
     from qwen_vl_prompts import is_native_qwen_checkpoint
 
     checkpoint = args.retrieval_model_name_or_path
-    device = torch.device(args.device)
+    device = torch.device("cuda", local_rank) if local_rank >= 0 else torch.device(args.device)
     if device.type == "cpu" and args.dtype != "float32":
         raise ValueError("CPU retrieval requires float32.")
     if not (checkpoint / "config.json").is_file():
@@ -710,12 +990,14 @@ def corpus_config(args, records, model_identity, dimension):
                 corpus_modality=modality, corpus=digest(contents))
 
 
-def retrieve(args):
+def retrieve(args, distributed_context=None) -> dict[str, Any] | None:
     import adaptive_views as views
     from adaptive_view_encoding import AdaptiveEncoder, TBPR_PROMPT_5
     from qwen_vl_pipeline import corpus_kind, dataset_records, query_kind
     import three_stage_retrieval_pipeline_adaptive_views as api
+    import torch.distributed as dist
 
+    context = distributed_context or api.DistributedContext()
     will_prepare = args.action != "search"
     will_search = args.action in {"search", "all"}
     dataset = api.build_dataset(args)
@@ -731,13 +1013,43 @@ def retrieve(args):
     if args.task_type == "it2t" and any(not row["text"].strip() or row.get("image") is None for row in queries):
         raise ValueError("Image-text queries require both an image and query text.")
 
-    model, processor, family = load_encoder(args)
+    model, processor, family = load_encoder(
+        args, local_rank=context.local_rank if context.is_distributed else -1,
+    )
     identity = views.model_identity(str(args.retrieval_model_name_or_path), model.config, processor, dtype=args.dtype)
     dimension = model.config.text_config.hidden_size
     config = corpus_config(args, records, identity, dimension)
     whole = WholeEncoder(model, processor, family, args)
-    selection = select_views(args, model, processor, identity, prepare=will_prepare)
+    selection = _main_process_result(
+        context,
+        lambda: select_views(args, model, processor, identity, prepare=will_prepare),
+    )
     view_prompt_type = TBPR_PROMPT_5 if args.task_type == "tbpr" and args.tbpr_type == "type" else None
+    keep_raw = args.stage2_scorer in WHOLE_SCORERS
+    pooled = args.stage2_scorer in MEAN_SCORERS
+    world_size = context.world_size
+    local_records, _, _ = record_shard(records, context.rank, world_size)
+    whole_config = dict(
+        config,
+        method=args.stage1_method,
+        sparse_length=args.sparse_length if whole.sparse else None,
+    )
+    if keep_raw:
+        whole_config["stores_raw_whole"] = True
+    stage1_path = distributed_artifact(
+        context,
+        args.artifact_root / args.dataset_name
+        / f"whole-{args.stage1_method}-{views.digest(whole_config)[:16]}",
+        whole_config,
+        prepare=will_prepare,
+        build=lambda path: build_stage1(
+            path, whole, local_records, dimension, keep_raw=keep_raw,
+            rank=context.rank, world=world_size,
+        ),
+        finalize=lambda path: finalize_stage1(
+            path, records, dimension, keep_raw=keep_raw, sparse=whole.sparse, world=world_size,
+        ),
+    )
     aspect = AdaptiveEncoder(model, processor, SimpleNamespace(
         model_name_or_path=str(args.retrieval_model_name_or_path),
         eol_type="disassembleeol_separate", calculate_type="concat",
@@ -745,34 +1057,43 @@ def retrieve(args):
         dataset_name=args.dataset_name, sparse_manual=False, reps_loc="after_pad", tbpr_type=args.tbpr_type,
         view_prompt_type=view_prompt_type,
     ), args.task_type, selection)
-    corpus_ids = [record["id"] for record in records]
-    base = args.artifact_root / args.dataset_name
-    keep_raw = args.stage2_scorer in WHOLE_SCORERS
-    pooled = args.stage2_scorer in MEAN_SCORERS
-    whole_config = dict(config, method=args.stage1_method,
-                        sparse_length=args.sparse_length if whole.sparse else None)
-    if keep_raw:
-        whole_config["stores_raw_whole"] = True
-    stage1_path = artifact(
-        base / f"whole-{args.stage1_method}-{views.digest(whole_config)[:16]}", whole_config,
-        prepare=will_prepare, build=lambda path: build_stage1(path, whole, records, dimension, keep_raw=keep_raw),
+    aspect_config = dict(
+        config,
+        views=selection["selected"],
+        views_fingerprint=selection["views_fingerprint"],
     )
-    aspect_config = dict(config, views=selection["selected"], views_fingerprint=selection["views_fingerprint"])
     if view_prompt_type is not None:
         aspect_config["view_prompt_type"] = view_prompt_type
     if pooled:
         aspect_config["representation"] = "raw_view_sum_fp32"
-    stage2_path = artifact(
-        base / f"views-{views.digest(aspect_config)[:16]}", aspect_config,
-        prepare=will_prepare, build=lambda path: build_stage2(
-            path, aspect, records, dimension, args.retrieval_batch_size, pooled=pooled),
+    stage2_path = distributed_artifact(
+        context,
+        args.artifact_root / args.dataset_name
+        / f"views-{views.digest(aspect_config)[:16]}",
+        aspect_config,
+        prepare=will_prepare,
+        build=lambda path: build_stage2(
+            path, aspect, local_records, dimension, args.retrieval_batch_size,
+            pooled=pooled, rank=context.rank, world=world_size,
+        ),
+        finalize=lambda path: finalize_stage2(
+            path, records, dimension, pooled, len(selection["selected"]), world_size,
+        ),
     )
     if args.action in {"prepare", "all"} and whole.sparse:
-        index_stage1(stage1_path, threads=args.sparse_threads)
+        _main_process_result(
+            context,
+            lambda: index_stage1(stage1_path, threads=args.sparse_threads),
+        )
+    corpus_ids = [record["id"] for record in records]
     if not will_search:
-        print(f"Stage 1 artifact: {stage1_path}\nStage 2 artifact: {stage2_path}")
-        if whole.sparse and args.action == "encode":
-            print(f'Build index: python -B src/three_stage_retrieval_pipeline_multiview.py index --sparse-root "{stage1_path}"')
+        if context.is_main:
+            print(f"Stage 1 artifact: {stage1_path}\nStage 2 artifact: {stage2_path}")
+            if whole.sparse and args.action == "encode":
+                print(
+                    f'Build index: python -B src/three_stage_retrieval_pipeline_multiview.py '
+                    f'index --sparse-root "{stage1_path}"',
+                )
         return None
 
     metadata = dict(config, stage1_artifact=str(stage1_path), stage2_artifact=str(stage2_path),
@@ -788,17 +1109,49 @@ def retrieve(args):
         metadata.update(ranker=views.checkpoint_identity(args.ranker_model_name_or_path),
                         rerank_template=args.rerank_template, modify_type=args.modify_type, rerank_num=args.rerank_num,
                         rerank_batch_size=args.rerank_batch_size)
+
+    local_queries = _query_shard(queries, context)
     start = perf_counter()
-    first, whole_queries = recall_stage1(args, stage1_path, whole, queries, corpus_ids, dimension, keep_raw=keep_raw)
-    stage1_elapsed = perf_counter() - start
-    api._validate_query_coverage({row["id"]: {} for row in queries}, first, "Stage 1")
+    local_expected = {row["id"]: {} for row in local_queries}
+
+    def run_local_stage1():
+        local_run, raw_queries = recall_stage1(
+            args, stage1_path, whole, local_queries, corpus_ids, dimension, keep_raw=keep_raw,
+        )
+        api._validate_query_coverage(local_expected, local_run, "Stage 1 local")
+        return local_run, raw_queries
+
+    local_first, whole_queries = _collective_local_result(context, run_local_stage1)
+    stage1_elapsed = _max_stage_seconds(perf_counter() - start, context)
     start = perf_counter()
-    second = rank_stage2(
-        args, first, stage2_path, aspect, queries, corpus_ids, dimension,
-        whole_path=stage1_path if keep_raw else None, whole_queries=whole_queries,
+    local_second = _collective_local_result(
+        context,
+        lambda: rank_stage2(
+            args, local_first, stage2_path, aspect, local_queries, corpus_ids, dimension,
+            whole_path=stage1_path if keep_raw else None, whole_queries=whole_queries,
+        ),
     )
-    elapsed = {"stage1": stage1_elapsed, "stage2": perf_counter() - start}
-    return first, second, metadata, elapsed
+    stage2_elapsed = _max_stage_seconds(perf_counter() - start, context)
+    first = api._gather_run(local_first, context)
+    second = api._gather_run(local_second, context)
+    if context.is_distributed:
+        query_counts = cast(list[int | None], [None for _ in range(context.world_size)])
+        dist.all_gather_object(query_counts, len(local_queries))
+        metadata["distributed"] = {
+            "world_size": context.world_size,
+            "per_rank_query_counts": query_counts,
+        }
+    else:
+        metadata["distributed"] = {"world_size": 1, "per_rank_query_counts": [len(local_queries)]}
+    if context.is_main:
+        api._validate_query_coverage({row["id"]: {} for row in queries}, first, "Stage 1")
+    return {
+        "first": first,
+        "second": second,
+        "local_second": local_second,
+        "metadata": metadata,
+        "elapsed": {"stage1": stage1_elapsed, "stage2": stage2_elapsed},
+    }
 
 
 def main(argv=None):
@@ -812,54 +1165,82 @@ def main(argv=None):
     from adaptive_views import atomic_json, digest
     import three_stage_retrieval_pipeline_adaptive_views as api
 
-    result = retrieve(args)
-    if result is None:
-        return
-    first, second, metadata, elapsed = result
-    stages = [
-        ("stage1", args.stage1_method, first),
-        ("stage2", args.stage2_scorer, second),
-    ]
-    if not args.stop_after_stage2:
-        import torch
+    context = api._initialise_distributed(args.local_rank)
+    try:
+        if context.is_distributed:
+            args.ranker_device_map = "none"
+        result = retrieve(args, context)
+        if result is None:
+            return
+        first, second = result["first"], result["second"]
+        metadata, elapsed = result["metadata"], result["elapsed"]
+        stages = []
+        if context.is_main:
+            stages.extend((
+                ("stage1", args.stage1_method, first),
+                ("stage2", args.stage2_scorer, second),
+            ))
 
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-        start = perf_counter()
-        ranked = {}
-        if any(second.values()):
-            if args.ranker_llava_image_mode == "base":
-                from qwen_vl_prompts import is_native_qwen_checkpoint
+        if not args.stop_after_stage2:
+            import torch
 
-                if is_native_qwen_checkpoint(args.ranker_model_name_or_path):
-                    args.ranker_llava_image_mode = "anyres"
-                elif metadata["model"]["family"].startswith("qwen"):
-                    # Qwen retrieval has the same artifact identity in both LLaVA modes.
-                    metadata["ranker_llava_image_mode"] = "base"
-            ranked = api.run_stage3(args, second)
-        elapsed["stage3"] = perf_counter() - start
-        third = {qid: ranked.get(qid, {}) for qid in second}
-        if set(ranked) - set(second) or any(set(docs) - set(second[qid]) for qid, docs in third.items()):
-            raise ValueError("Stage 3 returned a query or candidate outside the Stage 2 run")
-        stages.append(("stage3", args.rerank_template, third))
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            should_rerank: list[bool | None] = [None]
+            if context.is_main:
+                should_rerank[0] = bool(any(second.values()))
+            if context.is_distributed:
+                import torch.distributed as dist
 
-    output = args.output_root / args.dataset_name / args.dataset_split / digest(metadata)[:16]
-    reports = []
-    evaluation = api._build_recall_evaluation(args, first)
-    for name, variant, run in stages:
-        atomic_json(output / f"{name}_run.json", run)
-        api.write_trec_run(run, output / f"{name}_run.trec", name)
-        reports.extend(api.evaluate_recall(run, evaluation, stage=name, variant=variant))
-    atomic_json(output / "pipeline_metadata.json", metadata)
-    atomic_json(output / "recall_metrics.json", reports)
-    api.write_recall_metrics_csv(output / "recall_metrics.csv", reports, evaluation.k_values)
-    atomic_json(output / "timing_metrics.json", {"seconds": elapsed})
-    for row in reports:
-        if row["category"] == "all":
-            summary = ", ".join(f"R@{k}={value:.2%}" for k, value in row["recall"].items())
-            print(f"{row['stage']} ({row['variant']}): {summary}; {elapsed[row['stage']]:.2f}s")
-    print(f"Results: {output}")
+                dist.broadcast_object_list(should_rerank, src=0)
+            if should_rerank[0] is True:
+                if args.ranker_llava_image_mode == "base":
+                    from qwen_vl_prompts import is_native_qwen_checkpoint
+
+                    if is_native_qwen_checkpoint(args.ranker_model_name_or_path):
+                        args.ranker_llava_image_mode = "anyres"
+                    elif metadata["model"]["family"].startswith("qwen"):
+                        # Qwen retrieval has the same artifact identity in both LLaVA modes.
+                        metadata["ranker_llava_image_mode"] = "base"
+                start = perf_counter()
+                local_third = _collective_local_result(
+                    context,
+                    lambda: api.run_stage3(args, result["local_second"], context),
+                )
+                elapsed["stage3"] = _max_stage_seconds(perf_counter() - start, context)
+                ranked = api._gather_run(local_third, context)
+            else:
+                ranked = {}
+                elapsed["stage3"] = 0.0
+            if context.is_main:
+                third = {qid: ranked.get(qid, {}) for qid in second}
+                if set(ranked) - set(second) or any(
+                    set(docs) - set(second[qid]) for qid, docs in third.items()
+                ):
+                    raise ValueError("Stage 3 returned a query or candidate outside the Stage 2 run")
+                stages.append(("stage3", args.rerank_template, third))
+
+        if not context.is_main:
+            return
+        output = args.output_root / args.dataset_name / args.dataset_split / digest(metadata)[:16]
+        reports = []
+        evaluation = api._build_recall_evaluation(args, first)
+        for name, variant, run in stages:
+            atomic_json(output / f"{name}_run.json", run)
+            api.write_trec_run(run, output / f"{name}_run.trec", name)
+            reports.extend(api.evaluate_recall(run, evaluation, stage=name, variant=variant))
+        atomic_json(output / "pipeline_metadata.json", metadata)
+        atomic_json(output / "recall_metrics.json", reports)
+        api.write_recall_metrics_csv(output / "recall_metrics.csv", reports, evaluation.k_values)
+        atomic_json(output / "timing_metrics.json", {"seconds": elapsed})
+        for row in reports:
+            if row["category"] == "all":
+                summary = ", ".join(f"R@{k}={value:.2%}" for k, value in row["recall"].items())
+                print(f"{row['stage']} ({row['variant']}): {summary}; {elapsed[row['stage']]:.2f}s")
+        print(f"Results: {output}")
+    finally:
+        api._shutdown_distributed(context, synchronize=False)
 
 
 if __name__ == "__main__":

@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Compute and persist the modify_single caption-reranking prior (bias) per candidate.
 # Wrapper for src/prior_statistic.py; no retrieval or reranking is performed.
+#   bash scripts/prior_statistic.sh
 #   MODEL_PATH=/path/to/ckpt DATASET=flickr bash scripts/prior_statistic.sh
 #   MODEL_PATHS="/path/a /path/b" DATASET=coco QUERY_TYPE=image bash scripts/prior_statistic.sh
 #   MODEL_PATHS="/path/a /path/b" DATASETS="flickr coco llava" bash scripts/prior_statistic.sh
+# MODEL_PATH defaults to LLaVA-NeXT Mistral when neither MODEL_PATH nor MODEL_PATHS is set.
 # Datasets: flickr coco (image queries) llava remuq (it2t).
 set -euo pipefail
 
@@ -23,15 +25,17 @@ DATASET_SPLIT="${DATASET_SPLIT:-test}"
 DATA_ROOT="${DATA_ROOT:-/root/gpufree-share}"
 DEVICE="${DEVICE:-cuda}"
 DTYPE="${DTYPE-}"
-LLAVA_IMAGE_MODE="${LLAVA_IMAGE_MODE:-anyres}"
+LLAVA_IMAGE_MODE="${LLAVA_IMAGE_MODE:-base}"
 RERANK_BATCH_SIZE="${RERANK_BATCH_SIZE:-1}"
 TEMPLATE_NAME="${TEMPLATE_NAME:-what_caption_generation}"
-PRIOR_CACHE_DIR="${PRIOR_CACHE_DIR:-cache/rerank_prior}"
-STATS_DIR="${STATS_DIR:-prior_bias_stats}"
+PRIOR_CACHE_DIR="${PRIOR_CACHE_DIR:-/root/gpufree-share/cache/rerank_prior}"
+STATS_DIR="${STATS_DIR:-/root/gpufree-share/prior_bias_stats}"
 LIMIT="${LIMIT-}"
+MODEL_PATH="${MODEL_PATH-}"
+MODEL_PATHS="${MODEL_PATHS-}"
 
 if [[ -z "${MODEL_PATH:-}${MODEL_PATHS:-}" ]]; then
-    die "Set MODEL_PATH or MODEL_PATHS (space-separated checkpoint paths)."
+    MODEL_PATH="/root/gpufree-share/checkpoints/llava-hf-llava-v1.6-mistral-7b-hf"
 fi
 
 common_args=(
@@ -68,7 +72,7 @@ run_one() {
             ;;
         *) die "Unsupported dataset: $dataset (choose flickr coco llava remuq)." ;;
     esac
-    "${PYTHON_BIN:-python}" -B src/prior_statistic.py "${args[@]}" "${common_args[@]}" "$@"
+    "${PYTHON_BIN:-python}" -B src/prior_statistic.py "${args[@]}" "${common_args[@]}"
 }
 
 if [[ -n "${DATASETS:-}" ]]; then

@@ -6,10 +6,31 @@ cd "$PROJECT"
 
 # Configuration: edit the defaults below or set the same variables when running the script.
 ACTION="${ACTION:-all}"                    # all / encode / index / prepare / search
+# Single-job encode/prepare/all/search runs through DeepSpeed when GPUS>1.
+# Batch mode runs each model/dataset task sequentially with all GPUS.
+GPUS="${GPUS:-1}"
+NUM_NODES="${NUM_NODES:-1}"
+DEEPSPEED_BIN="${DEEPSPEED_BIN:-deepspeed}"
+MASTER_PORT="${MASTER_PORT:-29501}"
+
+[[ "${GPUS}" =~ ^[1-9][0-9]*$ ]] || { echo "GPUS must be a positive integer." >&2; exit 2; }
+[[ "${NUM_NODES}" =~ ^[1-9][0-9]*$ ]] || { echo "NUM_NODES must be a positive integer." >&2; exit 2; }
+[[ "${MASTER_PORT}" =~ ^[1-9][0-9]{0,4}$ ]] && (( MASTER_PORT <= 65535 )) || {
+    echo "MASTER_PORT must be an integer between 1 and 65535." >&2
+    exit 2
+}
+if [[ -n "${CUDA_VISIBLE_DEVICES:-}" ]]; then
+    IFS=',' read -r -a selected_gpu_ids <<< "${CUDA_VISIBLE_DEVICES}"
+    (( ${#selected_gpu_ids[@]} >= GPUS )) || {
+        echo "GPUS=${GPUS} exceeds CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}." >&2
+        exit 2
+    }
+fi
 
 # Batch example: use these settings in place of the corresponding empty defaults.
 # DATASETS="${DATASETS-flickr coco webqa}"
 # MODEL_FAMILIES="${MODEL_FAMILIES-qwen25 qwen3}"
+# GPUS=4 runs each batch job sequentially with four-GPU DeepSpeed inference.
 # Datasets: flickr coco CUHK-PEDES ICFG-PEDES RSTPReid webqa remuq llava.
 # Families: qwen2 qwen25 qwen3 llava_llama llava_mistral.
 DATASETS="${DATASETS-}"
@@ -28,6 +49,10 @@ QUERY_TYPE="${QUERY_TYPE-}"               # image / text; empty uses the dataset
 MODEL_FAMILY="${MODEL_FAMILY-}"           # Select one family by alias
 MODEL_PATH="${MODEL_PATH-}"               # Local checkpoint for one model; single-run default: LLaVA-NeXT Mistral
 LLAVA_IMAGE_MODE="${LLAVA_IMAGE_MODE:-base}" # base / anyres for LLaVA-NeXT. Qwen uses native preprocessing.
+batch_mode=false
+if [[ -n "${DATASETS-}${MODEL_FAMILIES-}${MODEL_FAMILY}${IR_QUERY_TYPES-}" ]]; then
+    batch_mode=true
+fi
 
 STOP_AFTER_STAGE2="${STOP_AFTER_STAGE2:-false}" # true: save Stage 1 and Stage 2 runs only
 RANKER_MODEL_PATH="${RANKER_MODEL_PATH-}"  # Global override; fallback is family ranker or retrieval model
@@ -45,6 +70,10 @@ if [[ "$ACTION" == index ]]; then
     exec "${PYTHON_BIN:-python}" -B src/three_stage_retrieval_pipeline_multiview.py index \
         --sparse-root "$SPARSE_ROOT" --threads "${SPARSE_THREADS:-16}" "$@"
 fi
+case "$ACTION" in
+    encode|prepare|all|search) ;;
+    *) echo "ACTION must be all, encode, prepare, search or index." >&2; exit 2 ;;
+esac
 
 TBPR_TYPE="${TBPR_TYPE:-}"                 # TBPR only: type (default) or origin_type
 DATASET_SPLIT="${DATASET_SPLIT:-test}"
@@ -59,6 +88,9 @@ STAGE1_DEPTH="${STAGE1_DEPTH:-200}"
 STAGE2_SCORER="${STAGE2_SCORER:-aligned}"
 STAGE2_DEPTH="${STAGE2_DEPTH:-20}"
 VIEW_PROBABILITY_MASS_THRESHOLD="${VIEW_PROBABILITY_MASS_THRESHOLD:-0.95}"
+# probability_mass: retain the probability-ranked prefix; all: retain hierarchical A-J.
+VIEW_SELECTION_MODE="${VIEW_SELECTION_MODE:-probability_mass}"
+VIEW_SELECTION_MODE="${VIEW_SELECTION_MODE,,}"
 USE_VIEW_PMI="${USE_VIEW_PMI:-false}"
 USE_HIERARCHICAL_VIEWS="${USE_HIERARCHICAL_VIEWS:-true}"  # true: A-J; false: A-T
 case "${USE_HIERARCHICAL_VIEWS,,}" in
@@ -66,6 +98,14 @@ case "${USE_HIERARCHICAL_VIEWS,,}" in
     false|0|no) pool_flag=--no-use-hierarchical-views ;;
     *) echo "USE_HIERARCHICAL_VIEWS must be true or false." >&2; exit 2 ;;
 esac
+case "$VIEW_SELECTION_MODE" in
+    probability_mass|all) ;;
+    *) echo "VIEW_SELECTION_MODE must be probability_mass or all." >&2; exit 2 ;;
+esac
+if [[ "$VIEW_SELECTION_MODE" == all && "${USE_HIERARCHICAL_VIEWS,,}" =~ ^(false|0|no)$ ]]; then
+    echo "VIEW_SELECTION_MODE=all requires USE_HIERARCHICAL_VIEWS=true." >&2
+    exit 2
+fi
 
 extra=()
 rerank=false
@@ -106,6 +146,7 @@ common_args=(
     --artifact-root "$ARTIFACT_ROOT" --selection-cache-root "$SELECTION_CACHE_ROOT" --output-root "$OUTPUT_ROOT"
     --stage1-method "$STAGE1_METHOD" --stage1-depth "$STAGE1_DEPTH"
     --stage2-scorer "$STAGE2_SCORER" --stage2-depth "$STAGE2_DEPTH"
+    --view-selection-mode "$VIEW_SELECTION_MODE"
     --view-probability-mass-threshold "$VIEW_PROBABILITY_MASS_THRESHOLD" "$pool_flag"
     --view-example-max-tokens "${VIEW_EXAMPLE_MAX_TOKENS:-16384}"
     --retrieval-batch-size "${RETRIEVAL_BATCH_SIZE:-1}" --device "${DEVICE:-cuda}"
@@ -122,8 +163,15 @@ for selector in DATASETS MODEL_FAMILIES IR_QUERY_TYPES; do
         unset "$selector"
     fi
 done
-if [[ -n "${DATASETS-}${MODEL_FAMILIES-}${MODEL_FAMILY}${IR_QUERY_TYPES-}" ]]; then
+if [[ "${batch_mode}" == true ]]; then
+    if (( GPUS > 1 )); then
+        command -v "$DEEPSPEED_BIN" >/dev/null 2>&1 || {
+            echo "DeepSpeed executable not found: ${DEEPSPEED_BIN}" >&2
+            exit 2
+        }
+    fi
     export DATASET QUERY_TYPE MODEL_FAMILY MODEL_PATH CHECKPOINT_ROOT RANKER_MODEL_PATH
+    export GPUS NUM_NODES DEEPSPEED_BIN MASTER_PORT
     exec "${PYTHON_BIN:-python}" -B src/three_stage_retrieval_pipeline_multiview.py batch "$ACTION" \
         "${common_args[@]}" "$@"
 fi
@@ -137,5 +185,20 @@ fi
 if [[ "$rerank" == true ]]; then
     single_args+=(--ranker-model-name-or-path "${RANKER_MODEL_PATH:-$MODEL_PATH}")
 fi
-exec "${PYTHON_BIN:-python}" -B src/three_stage_retrieval_pipeline_multiview.py "$ACTION" \
+
+LAUNCHER=("${PYTHON_BIN:-python}" -B)
+if (( GPUS > 1 )); then
+    command -v "$DEEPSPEED_BIN" >/dev/null 2>&1 || {
+        echo "DeepSpeed executable not found: ${DEEPSPEED_BIN}" >&2
+        exit 2
+    }
+    LAUNCHER=(
+        "$DEEPSPEED_BIN"
+        --num_gpus="$GPUS"
+        --num_nodes="$NUM_NODES"
+        --master_port="$MASTER_PORT"
+    )
+fi
+export PYTHONDONTWRITEBYTECODE=1
+exec "${LAUNCHER[@]}" src/three_stage_retrieval_pipeline_multiview.py "$ACTION" \
     "${single_args[@]}" "${common_args[@]}" "$@"

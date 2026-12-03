@@ -170,8 +170,8 @@ mistral_t2it_query_prompt = llava_mistral_template.format('<sent>\n<s>Summary ab
 mistral_t2it_corpus_prompt = llava_mistral_template.format('<image>\n<sent>\n<s>Summary above image and sentence in one word: ')
 it2t_query_prompt = llama3_template.format('<image>\n<sent>\n<|begin_of_text|>Summary above image and sentence in one word: ')
 it2t_corpus_prompt = llama3_template.format('<sent>\n<|begin_of_text|>Summary above sentence in one word: ')
-mistral_it2t_query_prompt = llava_mistral_template.format('<image>\n<sent>\n<|begin_of_text|>Summary above image and sentence in one word: ')
-mistral_it2t_corpus_prompt = llava_mistral_template.format('<sent>\n<|begin_of_text|>Summary above sentence in one word: ')
+mistral_it2t_query_prompt = llava_mistral_template.format('<image>\n<sent>\n<s>Summary above image and sentence in one word: ')
+mistral_it2t_corpus_prompt = llava_mistral_template.format('<sent>\n<s>Summary above sentence in one word: ')
 
 
 llama3_fashion_iq_composed_image_prompt = llama3_template.format('<image> change the style of this {} to <sent>\n<|begin_of_text|>Describe this modified {} in one word based on its style: ')
