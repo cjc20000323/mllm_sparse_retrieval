@@ -31,7 +31,8 @@ DEFAULTS = dict(PROMPT_TYPE="prompt_shared_5", TBPR_TYPE="type", DATASET_SPLIT="
     CHECKPOINT_ROOT="/root/autodl-fs/checkpoints", DATA_ROOT="/root/autodl-tmp",
     DENSE_OUTPUT_ROOT="./dense_output", SPARSE_OUTPUT_ROOT="./sparse_output", RESULT_ROOT="./three_stage_results",
     GPUS="1", NUM_NODES="1", DTYPE="float16", PER_DEVICE_BATCH_SIZE="1", DEEPSPEED_BIN="deepspeed",
-    PYTHON_BIN=sys.executable, EOL_TYPE="disassembleeol_separate", CALCULATE_TYPE="concat", SPARSE_MANUAL="false",
+    PYTHON_BIN=sys.executable, EOL_TYPE="disassembleeol_separate", CALCULATE_TYPE="concat",
+    VIEW_POSITION_MODE="default", SPARSE_MANUAL="false",
     REPS_LOC="after_pad", SPARSE_LENGTH="40", SPARSE_VALUE_TYPE="sum", SPARSE_LOWER_OR_UPPER="lower",
     SPARSE_VALUE_MEAN="false", IS_FILTERED="false", NUM_EXPENDED_TOKENS="0", RANDOM_VIEW_SEED="42",
     LLAVA_IMAGE_MODE="anyres", DRY_RUN="false", SPARSE_THREADS="16", USE_FREERET_DENSE="false",
@@ -56,7 +57,8 @@ CLI_ENV = dict(dataset_name="DATASET", dataset_split="DATASET_SPLIT", task_type=
     sparse_value_mean="SPARSE_VALUE_MEAN", is_filtered="IS_FILTERED", num_expended_tokens="NUM_EXPENDED_TOKENS",
     random_view_seed="RANDOM_VIEW_SEED", use_freeret_dense="USE_FREERET_DENSE", use_freeret_full_prompt="USE_FREERET_FULL_PROMPT",
     use_freeret_prompt_constraints="USE_FREERET_PROMPT_CONSTRAINTS", use_rerank_prior_cache="USE_RERANK_PRIOR_CACHE", overwrite="OVERWRITE",
-    modify_type="MODIFY_TYPE", rerank_template="RERANK_TEMPLATE", rerank_type="RERANK_TYPE")
+    modify_type="MODIFY_TYPE", rerank_template="RERANK_TEMPLATE", rerank_type="RERANK_TYPE",
+    view_position_mode="VIEW_POSITION_MODE")
 
 
 def boolean(value, name):
@@ -158,6 +160,10 @@ def build_jobs(action, group, environment=None, *, extra=(), project=PROJECT):
             raise ValueError(f"Invalid {name}")
     if c["SPARSE_MANUAL"] != "false" or (c["EOL_TYPE"], c["CALCULATE_TYPE"]) != ("disassembleeol_separate", "concat"):
         raise ValueError("These paired launchers require disassembleeol_separate + concat and SPARSE_MANUAL=false")
+    view_position_mode = c["VIEW_POSITION_MODE"].strip().lower()
+    if view_position_mode not in {"default", "restart_per_view"}:
+        raise ValueError("VIEW_POSITION_MODE must be default or restart_per_view")
+    c["VIEW_POSITION_MODE"] = view_position_mode
     if not c["DATASET_SPLIT"] or any(char in c["DATASET_SPLIT"] for char in "/\\"):
         raise ValueError("DATASET_SPLIT must be a split name")
     if c["TBPR_TYPE"] not in {"origin_type", "type", "type_1", "type_2"}:
@@ -210,6 +216,11 @@ def build_jobs(action, group, environment=None, *, extra=(), project=PROJECT):
         tag = c.get("ARTIFACT_MODEL_NAME") or model.name
         if not tag or tag in {".", ".."} or any(char in tag for char in "/\\"):
             raise ValueError("ARTIFACT_MODEL_NAME must be a directory basename")
+        view_position_suffix = ""
+        if view_position_mode == "restart_per_view" and family in {"llava_mistral", "llava_llama"}:
+            view_position_suffix = "_viewpos_restart"
+        dense_root = Path(str(path(c["DENSE_OUTPUT_ROOT"])) + view_position_suffix)
+        sparse_root = Path(str(path(c["SPARSE_OUTPUT_ROOT"])) + view_position_suffix)
         for dataset, ir_query in product(datasets, queries):
             if group == "ir":
                 task, query = "ir", ir_query
@@ -244,11 +255,11 @@ def build_jobs(action, group, environment=None, *, extra=(), project=PROJECT):
             leaf = f"{c['NUM_EXPENDED_TOKENS']}_no_manual_{c['SPARSE_LENGTH']}_{c['SPARSE_VALUE_TYPE']}_no_cluster_{reps}_disassembleeol_separate_{c['SPARSE_LOWER_OR_UPPER']}_{'mean' if c['SPARSE_VALUE_MEAN']=='true' else 'no_mean'}"
             if image_mode == "base" and (kind == "image" or task == "t2it"):
                 leaf += "_llava_base"
-            dense = mode(c.get("STAGE2_DENSE_INDEX") or c.get("DENSE_CORPUS_DIR") or str(Path(c["DENSE_OUTPUT_ROOT"]) / relative / leaf))
-            sparse = mode(c.get("SPARSE_CORPUS_DIR") or c.get("STAGE2_SPARSE_INDEX") or str(Path(c["SPARSE_OUTPUT_ROOT"]) / relative / leaf))
+            dense = mode(c.get("STAGE2_DENSE_INDEX") or c.get("DENSE_CORPUS_DIR") or str(dense_root / relative / leaf))
+            sparse = mode(c.get("SPARSE_CORPUS_DIR") or c.get("STAGE2_SPARSE_INDEX") or str(sparse_root / relative / leaf))
             stage2 = mode(c.get("STAGE2_SPARSE_INDEX") or str(sparse))
             stage1 = mode(c.get("STAGE1_SPARSE_INDEX") or str(stage2))
-            result = path(c["RESULT_ROOT"]) / tag / dataset / direction / c["DATASET_SPLIT"] / "sparse_concat_stage1"
+            result = path(c["RESULT_ROOT"]) / tag / dataset / direction / c["DATASET_SPLIT"] / f"sparse_concat_stage1{view_position_suffix}"
             if task == "tbpr":
                 result /= c["TBPR_TYPE"]
             result = output_path(result, c["STAGE2_METHOD"])
@@ -270,6 +281,7 @@ def build_jobs(action, group, environment=None, *, extra=(), project=PROJECT):
                     "--output_dir", str(path(c.get("ENCODE_OUTPUT_DIR") or c.get("OUTPUT_DIR") or str(Path("output/standard_tasks") / tag / dataset / c["DATASET_SPLIT"] / c["PROMPT_TYPE"] / kind))),
                     "--per_device_batch_size", c["PER_DEVICE_BATCH_SIZE"],
                     "--prompt_type", c["PROMPT_TYPE"], "--tbpr_type", c["TBPR_TYPE"], "--eol_type", c["EOL_TYPE"], "--calculate_type", c["CALCULATE_TYPE"],
+                    "--view_position_mode", view_position_mode,
                     "--sparse_manual", "false", "--reps_loc", reps, "--llava_image_mode", image_mode]
                 for name in ("SPARSE_LENGTH", "TEXT_SPARSE_LENGTH", "IMAGE_SPARSE_LENGTH", "SPARSE_VALUE_TYPE", "SPARSE_LOWER_OR_UPPER",
                              "NUM_EXPENDED_TOKENS", "RANDOM_VIEW_SEED"):
@@ -285,6 +297,7 @@ def build_jobs(action, group, environment=None, *, extra=(), project=PROJECT):
                            "src/three_stage_retrieval_pipeline.py", *flags]
                 values = dict(dataset_name=dataset, dataset_split=c["DATASET_SPLIT"], task_type=task, query_type=query,
                     tbpr_type=c["TBPR_TYPE"], data_root=str(path(c["DATA_ROOT"])), prompt_type=c["PROMPT_TYPE"],
+                    view_position_mode=view_position_mode,
                     stage1_sparse_index=str(stage1), stage2_dense_index=str(dense), stage2_sparse_index=str(stage2),
                     retrieval_model_name_or_path=str(model), ranker_model_name_or_path=str(ranker), output_dir=str(result),
                     retrieval_dtype=c.get("RETRIEVAL_DTYPE", c["DTYPE"]), ranker_dtype=c.get("RANKER_DTYPE", c["DTYPE"]),

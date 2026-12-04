@@ -133,9 +133,37 @@ class Job:
         return self.family, self.dataset, self.kind
 
 
+def expected_artifact_leaf(configuration, *, root=None):
+    """Return the base adaptive artifact directory name for a manifest config."""
+    from adaptive_views import artifact_view_name
+    from view_position_mode import (
+        DEFAULT_VIEW_POSITION_MODE,
+        RESTART_VIEW_POSITION_MODE,
+        TARGET_LLAVA_FAMILIES,
+        normalize_view_position_mode,
+    )
+
+    fingerprint = configuration.get("views_fingerprint", "")
+    if not isinstance(fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+        location = f" at {root}" if root is not None else ""
+        raise ValueError(f"Invalid views_fingerprint{location}")
+    leaf = artifact_view_name(fingerprint, configuration.get("view_prompt_type"))
+    mode = normalize_view_position_mode(
+        configuration.get("view_position_mode", DEFAULT_VIEW_POSITION_MODE)
+    )
+    if mode == RESTART_VIEW_POSITION_MODE:
+        family = (configuration.get("model") or {}).get("family")
+        if family not in TARGET_LLAVA_FAMILIES:
+            raise ValueError(
+                "view_position_mode=restart_per_view is only valid for LLaVA families"
+            )
+        leaf += "_viewpos_restart"
+    return leaf
+
+
 def check_artifact(root, manifest, configuration, *, selection=None, resolver=None, view_selection_token_variants=False, view_selection_prefix_tokens=False):
     """Validate all selected corpora before publishing the first index."""
-    from adaptive_views import artifact_view_name, resolve_token_variants
+    from adaptive_views import resolve_token_variants
     requested = resolve_token_variants(view_selection_token_variants)
     encoded_variants = configuration.get("version") == VARIANT_VERSION
     if encoded_variants != requested:
@@ -149,10 +177,7 @@ def check_artifact(root, manifest, configuration, *, selection=None, resolver=No
         resolve_prefix_tokens(view_selection_prefix_tokens, token_variants=view_selection_token_variants, selection=selection)
     if manifest.get("fingerprint") != digest(configuration):
         raise ValueError(f"Corrupt adaptive configuration fingerprint: {root / MANIFEST}")
-    fingerprint = configuration.get("views_fingerprint", "")
-    if not isinstance(fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
-        raise ValueError(f"Invalid views_fingerprint at {root}")
-    leaf = artifact_view_name(fingerprint, configuration.get("view_prompt_type"))
+    leaf = expected_artifact_leaf(configuration, root=root)
     expected_names = {leaf, leaf + "_llava_base"}
     if configuration.get("single_view_repeat") is not None:
         from single_view_repeat import mark_path, validate_saved

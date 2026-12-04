@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import sys
 import unittest
+from tempfile import TemporaryDirectory
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 
@@ -17,6 +19,8 @@ from view_position_mode import (  # noqa: E402
     normalize_view_position_mode,
     restart_span_positions,
 )
+from adaptive_sparse_index_batch import check_artifact, expected_artifact_leaf  # noqa: E402
+from adaptive_views import digest  # noqa: E402
 
 
 class ViewPositionModeTests(unittest.TestCase):
@@ -52,6 +56,71 @@ class ViewPositionModeTests(unittest.TestCase):
     def test_span_row_count_is_checked(self):
         with self.assertRaises(ValueError):
             restart_span_positions(torch.zeros(1, 4, dtype=torch.long), [])
+
+
+class ExpectedArtifactLeafTests(unittest.TestCase):
+    fingerprint = "a" * 64
+
+    def configuration(self, **overrides):
+        value = {
+            "views_fingerprint": self.fingerprint,
+            "model": {"family": "llava_mistral"},
+        }
+        value.update(overrides)
+        return value
+
+    def test_default_does_not_add_view_position_suffix(self):
+        self.assertEqual(
+            expected_artifact_leaf(self.configuration(view_position_mode="default")),
+            self.fingerprint[:16],
+        )
+
+    def test_restart_adds_suffix_after_view_prompt_type(self):
+        self.assertEqual(
+            expected_artifact_leaf(self.configuration(
+                view_position_mode="restart_per_view",
+                view_prompt_type="tbpr_prompt_5",
+            )),
+            self.fingerprint[:16] + "_tbpr_prompt_5_viewpos_restart",
+        )
+
+    def test_restart_rejects_non_llava_family(self):
+        with self.assertRaises(ValueError):
+            expected_artifact_leaf(self.configuration(
+                view_position_mode="restart_per_view",
+                model={"family": "qwen2_5_vl"},
+            ))
+
+    def test_invalid_mode_is_rejected(self):
+        with self.assertRaises(ValueError):
+            expected_artifact_leaf(self.configuration(view_position_mode="invalid"))
+
+    def test_check_artifact_accepts_restart_directory(self):
+        configuration = self.configuration(
+            view_position_mode="restart_per_view",
+            view_prompt_type="tbpr_prompt_5",
+            model={"family": "llava_mistral"},
+        )
+        manifest = {
+            "fingerprint": digest(configuration),
+            "configuration": configuration,
+        }
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary) / (
+                self.fingerprint[:16] + "_tbpr_prompt_5_viewpos_restart"
+            )
+            root.mkdir()
+            with (
+                patch("adaptive_view_shuffle.validate"),
+                patch("adaptive_view_shuffle.mark_path", side_effect=lambda path, *args, **kwargs: path),
+                patch("dense_representation.validate_artifact"),
+                patch("stc_sparse.validate_bundle"),
+                patch("lens_sparse.validate_bundle"),
+                patch("adaptive_sparse_index_batch.validate_index_selection"),
+                patch("adaptive_sparse_index_batch.collection_plan"),
+                patch("adaptive_sparse_index_batch.canonical_index", return_value=None),
+            ):
+                check_artifact(root, manifest, configuration)
 
 
 if __name__ == "__main__":

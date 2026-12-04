@@ -128,6 +128,7 @@ SPARSE_VALUE_MEAN="${SPARSE_VALUE_MEAN-false}"
 IS_FILTERED="${IS_FILTERED-false}"
 NUM_EXPENDED_TOKENS="${NUM_EXPENDED_TOKENS-0}"
 TBPR_TYPE="${TBPR_TYPE-type}"  # origin_type / type
+VIEW_POSITION_MODE="${VIEW_POSITION_MODE-default}"
 
 # ===== 图像处理 =====
 LLAVA_IMAGE_MODE="${LLAVA_IMAGE_MODE-anyres}"  # anyres / base；base 仅支持 LLaVA-NeXT
@@ -233,7 +234,7 @@ if [[ "${RUN_ONE}" == true ]]; then
     done
     OUTPUT_DIR="${OUTPUT_DIR:-$(stage2_mode_path "${ADAPTIVE_OUTPUT_ROOT}/${MODEL_PATH##*/}/${DATASET}/${QUERY}/${DATASET_SPLIT:-test}${LLAVA_RESULT_SUFFIX}/stage1_${STAGE1_DEPTH}_stage2_${STAGE2_DEPTH}")}"
     printf 'Results: %s\n' "${OUTPUT_DIR}"
-    exec "${DEEPSPEED_BIN:-deepspeed}" --num_gpus="${GPUS:-2}" --num_nodes="${NUM_NODES:-1}" src/three_stage_retrieval_pipeline_adaptive_views.py "${STC_ARGS[@]}" "${LENS_ARGS[@]}" --stage2-method "${STAGE2_METHOD}" --view-probability-mass "${USE_VIEW_PROBABILITY_MASS}" --view-probability-mass-threshold "${VIEW_PROBABILITY_MASS_THRESHOLD}" --view-selection-run-id "${VIEW_SELECTION_RUN_ID}" --use_freeret_dense "${USE_FREERET_DENSE}" --use_freeret_prompt_constraints "${USE_FREERET_PROMPT_CONSTRAINTS}" --use_freeret_full_prompt "${USE_FREERET_FULL_PROMPT}" \
+    exec "${DEEPSPEED_BIN:-deepspeed}" --num_gpus="${GPUS:-2}" --num_nodes="${NUM_NODES:-1}" src/three_stage_retrieval_pipeline_adaptive_views.py "${STC_ARGS[@]}" "${LENS_ARGS[@]}" --stage2-method "${STAGE2_METHOD}" --view-position-mode "${VIEW_POSITION_MODE}" --view-probability-mass "${USE_VIEW_PROBABILITY_MASS}" --view-probability-mass-threshold "${VIEW_PROBABILITY_MASS_THRESHOLD}" --view-selection-run-id "${VIEW_SELECTION_RUN_ID}" --use_freeret_dense "${USE_FREERET_DENSE}" --use_freeret_prompt_constraints "${USE_FREERET_PROMPT_CONSTRAINTS}" --use_freeret_full_prompt "${USE_FREERET_FULL_PROMPT}" \
         --retrieval-llava-image-mode "${RETRIEVAL_LLAVA_IMAGE_MODE}" --ranker-llava-image-mode "${RANKER_LLAVA_IMAGE_MODE}" \
         --adaptive-views --view-selection-token-variants "${USE_VIEW_TOKEN_VARIANTS}" --view-selection-file "${VIEW_SELECTION_FILE}" --dataset-name "${DATASET}" \
         --dataset-split "${DATASET_SPLIT:-test}" --task-type "${TASK}" --query-type "${QUERY}" \
@@ -265,7 +266,7 @@ for name in VIEW_EXAMPLE_MODE VIEW_EXAMPLE_MAX_TOKENS \
     DENSE_OUTPUT_ROOT SPARSE_OUTPUT_ROOT ADAPTIVE_OUTPUT_ROOT OUTPUT_DIR GPUS NUM_NODES DTYPE \
     RETRIEVAL_DTYPE RANKER_DTYPE DRY_RUN OVERWRITE BASH_BIN DEEPSPEED_BIN REPS_LOC \
     SPARSE_LENGTH TEXT_SPARSE_LENGTH IMAGE_SPARSE_LENGTH SPARSE_VALUE_TYPE SPARSE_LOWER_OR_UPPER SPARSE_VALUE_MEAN IS_FILTERED \
-    NUM_EXPENDED_TOKENS TBPR_TYPE LLAVA_IMAGE_MODE RETRIEVAL_LLAVA_IMAGE_MODE RANKER_LLAVA_IMAGE_MODE QWEN_MIN_PIXELS QWEN_MAX_PIXELS \
+    NUM_EXPENDED_TOKENS TBPR_TYPE VIEW_POSITION_MODE LLAVA_IMAGE_MODE RETRIEVAL_LLAVA_IMAGE_MODE RANKER_LLAVA_IMAGE_MODE QWEN_MIN_PIXELS QWEN_MAX_PIXELS \
     RANKER_QWEN_MIN_PIXELS RANKER_QWEN_MAX_PIXELS USE_VIEW_PMI USE_VIEW_OVERLAP_SELECTION VIEW_SELECTION_MODALITY VIEW_SELECTION_SPLIT VIEW_SELECTION_ROUNDS \
     VIEW_TEXTS_PER_ROUND VIEW_IMAGES_PER_ROUND VIEW_SELECTION_SEED VIEW_SELECTED_COUNT VIEW_OVERLAP_THRESHOLD VIEW_OVERLAP_SAMPLES VIEW_OVERLAP_SEED \
     STAGE1_DEPTH STAGE2_DEPTH SPARSE_THREADS RETRIEVAL_BATCH_SIZE HYBRID_ALPHA SELECT_HYBRID_ALPHA RERANK_NUM \

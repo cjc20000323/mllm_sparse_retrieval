@@ -146,6 +146,7 @@ SPARSE_VALUE_MEAN="${SPARSE_VALUE_MEAN-false}"
 IS_FILTERED="${IS_FILTERED-false}"
 NUM_EXPENDED_TOKENS="${NUM_EXPENDED_TOKENS-0}"
 TBPR_TYPE="${TBPR_TYPE-origin_type}"     # origin_type / type
+VIEW_POSITION_MODE="${VIEW_POSITION_MODE-default}"
 
 # ===== 图像处理 =====
 LLAVA_IMAGE_MODE="${LLAVA_IMAGE_MODE-anyres}"              # anyres / base；base 仅支持 LLaVA-NeXT
@@ -238,7 +239,7 @@ if [[ "${RUN_ONE}" == true ]]; then
         --dataset_split "${DATASET_SPLIT:-test}" --task_type "${TASK}" --encode_type "${ENCODE_TYPE:-${KIND}}" \
         --adaptive_data_root "${DATA_ROOT:-/root/autodl-tmp}" --output_dir "${OUTPUT_DIR:-./adaptive_encode_logs}" \
         --dense_output_dir "${DENSE_OUTPUT_ROOT:-./dense_output}" --sparse_output_dir "${SPARSE_OUTPUT_ROOT:-./sparse_output}" \
-        --eol_type disassembleeol_separate --calculate_type concat --sparse_manual false \
+        --eol_type disassembleeol_separate --calculate_type concat --view_position_mode "${VIEW_POSITION_MODE}" --sparse_manual false \
         --prompt_type prompt_5 --random_view_seed 42 --reps_loc "${REPS_LOC:-after_pad}" \
         --per_device_batch_size "${PER_DEVICE_BATCH_SIZE:-1}" --sparse_length "${SPARSE_LENGTH:-40}" \
         --text_sparse_length "${TEXT_SPARSE_LENGTH:-${SPARSE_LENGTH:-40}}" --image_sparse_length "${IMAGE_SPARSE_LENGTH:-${SPARSE_LENGTH:-40}}" \
@@ -277,7 +278,7 @@ for name in SINGLE_VIEW_REPEAT_SELECTED_COUNT VIEW_EXAMPLE_MODE VIEW_EXAMPLE_MAX
     GPUS NUM_NODES DTYPE PER_DEVICE_BATCH_SIZE DRY_RUN BASH_BIN DEEPSPEED_BIN \
     USE_RERANK_PRIOR_CACHE RERANK_PRIOR_CACHE_DIR RERANK_TEMPLATE RERANK_BATCH_SIZE RERANK_REPS_LOC \
     REPS_LOC SPARSE_LENGTH TEXT_SPARSE_LENGTH IMAGE_SPARSE_LENGTH SPARSE_VALUE_TYPE SPARSE_LOWER_OR_UPPER \
-    SPARSE_VALUE_MEAN IS_FILTERED NUM_EXPENDED_TOKENS TBPR_TYPE LLAVA_IMAGE_MODE QWEN_MIN_PIXELS QWEN_MAX_PIXELS \
+    SPARSE_VALUE_MEAN IS_FILTERED NUM_EXPENDED_TOKENS TBPR_TYPE VIEW_POSITION_MODE LLAVA_IMAGE_MODE QWEN_MIN_PIXELS QWEN_MAX_PIXELS \
     VIEW_SELECTION_FILE VIEW_SELECTION_SPLIT VIEW_SELECTION_ROUNDS VIEW_TEXTS_PER_ROUND VIEW_IMAGES_PER_ROUND VIEW_SELECTION_SEED; do
     BATCH_ENV+=("${name}=${!name}")
 done

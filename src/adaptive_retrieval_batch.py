@@ -44,7 +44,7 @@ PIPELINE_NAMES = (*STC_NAMES, *LENS_NAMES,
     "VIEW_SELECTION_RUN_ID",
     "USE_HIERARCHICAL_VIEWS",
     "USE_FREERET_DENSE", "USE_FREERET_PROMPT_CONSTRAINTS", "USE_FREERET_FULL_PROMPT", "GPUS", "NUM_NODES", "DEEPSPEED_BIN", "DTYPE", "LLAVA_IMAGE_MODE", "RETRIEVAL_DTYPE", "RANKER_DTYPE",
-    "RETRIEVAL_LLAVA_IMAGE_MODE", "RANKER_LLAVA_IMAGE_MODE", "REPS_LOC", "SPARSE_LENGTH", "TEXT_SPARSE_LENGTH",
+    "RETRIEVAL_LLAVA_IMAGE_MODE", "RANKER_LLAVA_IMAGE_MODE", "VIEW_POSITION_MODE", "REPS_LOC", "SPARSE_LENGTH", "TEXT_SPARSE_LENGTH",
     "IMAGE_SPARSE_LENGTH", "SPARSE_VALUE_TYPE", "SPARSE_LOWER_OR_UPPER", "SPARSE_VALUE_MEAN", "IS_FILTERED",
     "NUM_EXPENDED_TOKENS", "TBPR_TYPE", "QWEN_MIN_PIXELS", "QWEN_MAX_PIXELS",
     "RANKER_QWEN_MIN_PIXELS", "RANKER_QWEN_MAX_PIXELS", *RETRIEVAL_DEFAULTS,
@@ -100,6 +100,8 @@ def pipeline_controls(env, *, stop_after_stage2=False):
     if controls["SHUFFLE_VIEW_OPTIONS"] == "true" and not controls["VIEW_SELECTION_RUN_ID"]:
         raise ValueError("Shuffled retrieval needs VIEW_SELECTION_RUN_ID from encoding; retrieval never generates a new permutation")
     controls.update({name: env.get(name) or default for name, default in RETRIEVAL_DEFAULTS.items()})
+    if controls["VIEW_POSITION_MODE"] not in {"default", "restart_per_view"}:
+        raise ValueError("VIEW_POSITION_MODE must be default or restart_per_view")
     if controls["STAGE2_METHOD"] not in {"hybrid", "dense"}:
         raise ValueError("STAGE2_METHOD must be hybrid or dense")
     if controls.get("SINGLE_VIEW_REPEAT_SELECTED_COUNT") == "true" and (
@@ -252,6 +254,8 @@ def namespaces(settings, family, dataset, task, kind):
     c = settings.controls
     model = SimpleNamespace(model_name_or_path=str(settings.models[family]),
                             eol_type="disassembleeol_separate", calculate_type="concat")
+    if c.get("VIEW_POSITION_MODE", "default") != "default":
+        model.view_position_mode = c["VIEW_POSITION_MODE"]
     if c.get("SINGLE_VIEW_REPEAT_SELECTED_COUNT") == "true":
         if family not in {"llava_llama", "llava_mistral"} or task != "ir" or dataset not in {"flickr", "coco"}:
             raise ValueError("Single-view repetition supports LLaVA Flickr/COCO IR only")
@@ -515,7 +519,7 @@ def prepare_jobs(settings, *, identity_loader=None, backend=None, auto_modify=Fa
                               selection_cache_fingerprint=views.digest(cache_key), ranker=None if stop_after_stage2 else views.checkpoint_identity(ranker),
                               parameters={k: v for k, v in variables.items() if k not in {
                                    "VIEW_EXAMPLE_MODE", "VIEW_EXAMPLE_MAX_TOKENS", "USE_VIEW_PROBABILITY_MASS", "VIEW_PROBABILITY_MASS_THRESHOLD",
-                                  "GPUS", "NUM_NODES", "DEEPSPEED_BIN", "OVERWRITE", "JOB_MODIFY_TYPE", "USE_RERANK_PRIOR_CACHE", "RERANK_TEMPLATE", "USE_FREERET_DENSE", "USE_FREERET_PROMPT_CONSTRAINTS", "USE_FREERET_FULL_PROMPT", "SHUFFLE_VIEW_OPTIONS", "VIEW_SELECTION_RUN_ID", "USE_HIERARCHICAL_VIEWS", "STAGE2_METHOD"}})
+                                  "GPUS", "NUM_NODES", "DEEPSPEED_BIN", "OVERWRITE", "JOB_MODIFY_TYPE", "USE_RERANK_PRIOR_CACHE", "RERANK_TEMPLATE", "USE_FREERET_DENSE", "USE_FREERET_PROMPT_CONSTRAINTS", "USE_FREERET_FULL_PROMPT", "SHUFFLE_VIEW_OPTIONS", "VIEW_SELECTION_RUN_ID", "USE_HIERARCHICAL_VIEWS", "STAGE2_METHOD", "VIEW_POSITION_MODE"}})
                 if c.get("SINGLE_VIEW_REPEAT_SELECTED_COUNT") == "true":
                     config["single_view_repeat"] = expected["configuration"]["single_view_repeat"]
                 else:

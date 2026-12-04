@@ -30,6 +30,7 @@ GROUPS = {
 # the rest of the parent environment (including credentials) is never logged.
 DEFAULTS = {
     "GPUS": "1", "NUM_NODES": "1", "DTYPE": "float16", "LLAVA_IMAGE_MODE": "anyres",
+    "VIEW_POSITION_MODE": "default",
     "PER_DEVICE_BATCH_SIZE": "1", "SPARSE_LENGTH": "40", "SPARSE_VALUE_TYPE": "sum",
     "SPARSE_LOWER_OR_UPPER": "lower", "IS_FILTERED": "false", "SPARSE_VALUE_MEAN": "false",
     "NUM_EXPENDED_TOKENS": "0", "TBPR_TYPE": "origin_type", "REPS_LOC": "after_pad",
