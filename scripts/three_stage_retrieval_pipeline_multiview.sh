@@ -55,12 +55,29 @@ if [[ -n "${DATASETS-}${MODEL_FAMILIES-}${MODEL_FAMILY}${IR_QUERY_TYPES-}" ]]; t
 fi
 
 STOP_AFTER_STAGE2="${STOP_AFTER_STAGE2:-false}" # true: save Stage 1 and Stage 2 runs only
+RANKER_FAMILY="${RANKER_FAMILY-}"           # Optional single ranker family; takes precedence over its list
+RANKER_FAMILIES="${RANKER_FAMILIES-}"       # Optional whitespace-separated ranker family list
+# Example: RANKER_FAMILIES="qwen25 llava_mistral"; override one with RANKER_PATH_QWEN25=/path/to/checkpoint.
 RANKER_MODEL_PATH="${RANKER_MODEL_PATH-}"  # Global override; fallback is family ranker or retrieval model
+# Global whitespace-separated ranker list. It takes precedence over RANKER_MODEL_PATH.
+# Example: RANKER_MODEL_PATHS="/path/to/ranker-a /path/to/ranker-b"
+RANKER_MODEL_PATHS="${RANKER_MODEL_PATHS-}"
 RERANK_TEMPLATE="${RERANK_TEMPLATE-}"     # empty: what_caption_generation
 # With the default template, empty uses modify_single for image-to-text and image-text-to-text, no otherwise.
 MODIFY_TYPE="${MODIFY_TYPE-}"             # no / modify_single
 RERANK_NUM="${RERANK_NUM:-20}"
 RERANK_BATCH_SIZE="${RERANK_BATCH_SIZE:-1}"
+
+ranker_family_directory() {
+    case "${1,,}" in
+        qwen2) printf '%s\n' "Qwen-Qwen2-VL-7B-Instruct" ;;
+        qwen25) printf '%s\n' "Qwen-Qwen2.5-VL-7B-Instruct" ;;
+        qwen3) printf '%s\n' "Qwen-Qwen3-VL-8B-Instruct" ;;
+        llava_llama) printf '%s\n' "llava-hf-llama3-llava-next-8b-hf" ;;
+        llava_mistral) printf '%s\n' "llava-hf-llava-v1.6-mistral-7b-hf" ;;
+        *) return 1 ;;
+    esac
+}
 
 if [[ "$ACTION" == index ]]; then
     if [[ -z "${SPARSE_ROOT:-}" ]]; then
@@ -83,10 +100,18 @@ SELECTION_CACHE_ROOT="${SELECTION_CACHE_ROOT:-sparse_output}"
 OUTPUT_ROOT="${OUTPUT_ROOT:-three_stage_multiview_results}"
 
 STAGE1_METHOD="${STAGE1_METHOD:-dense}"     # dense / sparse
+RETRIEVAL_ORDER="${RETRIEVAL_ORDER:-three_stage}" # three_stage / mean_first
 STAGE1_DEPTH="${STAGE1_DEPTH:-200}"
 # aligned / maxsim / aligned_with_whole / maxsim_with_whole / mean_views / mean_views_with_whole
 STAGE2_SCORER="${STAGE2_SCORER:-aligned}"
-STAGE2_DEPTH="${STAGE2_DEPTH:-20}"
+# Whitespace-separated list; when set, it takes precedence over STAGE2_SCORER.
+# Example: STAGE2_SCORERS="aligned mean_views"
+STAGE2_SCORERS="${STAGE2_SCORERS:-}"
+STAGE2_DEPTH="${STAGE2_DEPTH:-20}" # three_stage only; mean_first reranks RERANK_NUM candidates
+case "${RETRIEVAL_ORDER}" in
+    three_stage|mean_first) ;;
+    *) echo "RETRIEVAL_ORDER must be three_stage or mean_first." >&2; exit 2 ;;
+esac
 VIEW_PROBABILITY_MASS_THRESHOLD="${VIEW_PROBABILITY_MASS_THRESHOLD:-0.95}"
 # probability_mass: retain the probability-ranked prefix; all: retain hierarchical A-J.
 VIEW_SELECTION_MODE="${VIEW_SELECTION_MODE:-probability_mass}"
@@ -141,12 +166,35 @@ fi
 if [[ -n "${DTYPE:-}" ]]; then
     extra+=(--dtype "$DTYPE")
 fi
+explicit_stage2_scorers=false
+for argument in "$@"; do
+    case "$argument" in
+        --stage2-scorer|--stage2-scorer=*|--stage2-scorers|--stage2-scorers=*)
+            explicit_stage2_scorers=true
+            break
+            ;;
+    esac
+done
+stage2_args=()
+if [[ "$explicit_stage2_scorers" == false ]]; then
+    if [[ -n "$STAGE2_SCORERS" ]]; then
+        read -r -a stage2_values <<< "$STAGE2_SCORERS"
+        (( ${#stage2_values[@]} > 0 )) || {
+            echo "STAGE2_SCORERS must contain at least one scorer." >&2
+            exit 2
+        }
+        stage2_args=(--stage2-scorers "${stage2_values[@]}")
+    else
+        stage2_args=(--stage2-scorer "$STAGE2_SCORER")
+    fi
+fi
 common_args=(
     --dataset-split "$DATASET_SPLIT" --data-root "$DATA_ROOT"
     --artifact-root "$ARTIFACT_ROOT" --selection-cache-root "$SELECTION_CACHE_ROOT" --output-root "$OUTPUT_ROOT"
     --view-position-mode "${VIEW_POSITION_MODE:-default}"
+    --retrieval-order "$RETRIEVAL_ORDER"
     --stage1-method "$STAGE1_METHOD" --stage1-depth "$STAGE1_DEPTH"
-    --stage2-scorer "$STAGE2_SCORER" --stage2-depth "$STAGE2_DEPTH"
+    "${stage2_args[@]}" --stage2-depth "$STAGE2_DEPTH"
     --view-selection-mode "$VIEW_SELECTION_MODE"
     --view-probability-mass-threshold "$VIEW_PROBABILITY_MASS_THRESHOLD" "$pool_flag"
     --view-example-max-tokens "${VIEW_EXAMPLE_MAX_TOKENS:-16384}"
@@ -171,7 +219,8 @@ if [[ "${batch_mode}" == true ]]; then
             exit 2
         }
     fi
-    export DATASET QUERY_TYPE MODEL_FAMILY MODEL_PATH CHECKPOINT_ROOT RANKER_MODEL_PATH
+    export DATASET QUERY_TYPE MODEL_FAMILY MODEL_PATH CHECKPOINT_ROOT
+    export RANKER_FAMILY RANKER_FAMILIES RANKER_MODEL_PATH RANKER_MODEL_PATHS
     export GPUS NUM_NODES DEEPSPEED_BIN MASTER_PORT
     exec "${PYTHON_BIN:-python}" -B src/three_stage_retrieval_pipeline_multiview.py batch "$ACTION" \
         "${common_args[@]}" "$@"
@@ -183,8 +232,45 @@ single_args=(--dataset-name "$DATASET" --retrieval-model-name-or-path "$MODEL_PA
 if [[ -n "$QUERY_TYPE" ]]; then
     single_args+=(--query-type "$QUERY_TYPE")
 fi
-if [[ "$rerank" == true ]]; then
-    single_args+=(--ranker-model-name-or-path "${RANKER_MODEL_PATH:-$MODEL_PATH}")
+explicit_ranker_models=false
+for argument in "$@"; do
+    case "$argument" in
+        --ranker-model-name-or-path|--ranker-model-name-or-path=*|--ranker-model-name-or-paths|--ranker-model-name-or-paths=*)
+            explicit_ranker_models=true
+            break
+            ;;
+    esac
+done
+if [[ "$rerank" == true && "$explicit_ranker_models" == false ]]; then
+    if [[ -n "$RANKER_FAMILY$RANKER_FAMILIES" ]]; then
+        read -r -a ranker_family_values <<< "${RANKER_FAMILY:-$RANKER_FAMILIES}"
+        (( ${#ranker_family_values[@]} > 0 )) || {
+            echo "RANKER_FAMILIES must contain at least one model family." >&2
+            exit 2
+        }
+        ranker_paths=()
+        for ranker_family in "${ranker_family_values[@]}"; do
+            family_directory="$(ranker_family_directory "$ranker_family")" || {
+                echo "Unsupported ranker family: ${ranker_family}" >&2
+                exit 2
+            }
+            override_name="RANKER_PATH_${ranker_family^^}"
+            override_path="${!override_name-}"
+            ranker_paths+=(
+                "${override_path:-${CHECKPOINT_ROOT:-/root/gpufree-share/checkpoints}/${family_directory}}"
+            )
+        done
+        single_args+=(--ranker-model-name-or-paths "${ranker_paths[@]}")
+    elif [[ -n "$RANKER_MODEL_PATHS" ]]; then
+        read -r -a ranker_paths <<< "$RANKER_MODEL_PATHS"
+        (( ${#ranker_paths[@]} > 0 )) || {
+            echo "RANKER_MODEL_PATHS must contain at least one model path." >&2
+            exit 2
+        }
+        single_args+=(--ranker-model-name-or-paths "${ranker_paths[@]}")
+    else
+        single_args+=(--ranker-model-name-or-path "${RANKER_MODEL_PATH:-$MODEL_PATH}")
+    fi
 fi
 
 LAUNCHER=("${PYTHON_BIN:-python}" -B)

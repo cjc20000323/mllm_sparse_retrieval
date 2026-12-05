@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import gc
 from hashlib import sha256
 import inspect
@@ -9,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import pickle
+import re
 import shutil
 import subprocess
 import sys
@@ -36,12 +38,135 @@ TEXT_ENCODING_VERSION = 1
 IMAGE_ENCODING_VERSION = 2
 MEAN_WITH_WHOLE = "mean_views_with_whole"
 MEAN_SCORERS = ("mean_views", MEAN_WITH_WHOLE)
+THREE_STAGE = "three_stage"
+MEAN_FIRST = "mean_first"
+RETRIEVAL_ORDERS = (THREE_STAGE, MEAN_FIRST)
 VIEW_SCORERS_WITH_WHOLE = {"aligned_with_whole": "aligned", "maxsim_with_whole": "maxsim"}
+STAGE2_SCORERS = ("aligned", "maxsim", *VIEW_SCORERS_WITH_WHOLE, *MEAN_SCORERS)
 WHOLE_SCORERS = (MEAN_WITH_WHOLE, *VIEW_SCORERS_WITH_WHOLE)
 RETRIEVAL_ACTIONS = ("encode", "prepare", "search", "all")
 VIEW_SELECTION_MODES = ("probability_mass", "all")
 ALL_VIEWS_STRATEGY = "all_hierarchical_views"
 ResultT = TypeVar("ResultT")
+
+
+def absolute_path_without_resolving(path):
+    expanded = path.expanduser()
+    return expanded if expanded.is_absolute() else (Path.cwd() / expanded).absolute()
+
+
+def stage2_scorer_names(args) -> tuple[str, ...]:
+    """Return the ordered scorer list while accepting legacy single-scorer namespaces."""
+    configured = getattr(args, "stage2_scorers", None)
+    if configured:
+        scorers = tuple(str(scorer) for scorer in configured)
+    else:
+        legacy = getattr(args, "stage2_scorer", "aligned")
+        scorers = (str(legacy or "aligned"),)
+    if len(set(scorers)) != len(scorers):
+        raise ValueError("Stage 2 scorer values must be unique")
+    return scorers
+
+
+def stage2_scorer_namespaces(args) -> list[argparse.Namespace]:
+    """Build isolated argument namespaces in the requested execution order."""
+    scorers = stage2_scorer_names(args)
+    if len(scorers) == 1:
+        args.stage2_scorer = scorers[0]
+        args.stage2_scorers = scorers
+        return [args]
+    result = []
+    for scorer in scorers:
+        invocation = copy.deepcopy(args)
+        invocation.stage2_scorer = scorer
+        invocation.stage2_scorers = (scorer,)
+        result.append(invocation)
+    return result
+
+
+def ranker_model_names(args) -> tuple[str, ...]:
+    """Return the ordered ranker checkpoint list."""
+    configured = getattr(args, "ranker_model_name_or_paths", None)
+    if configured:
+        rankers = tuple(str(path) for path in configured)
+    else:
+        ranker = (
+            getattr(args, "ranker_model_name_or_path", None)
+            or getattr(args, "retrieval_model_name_or_path", None)
+        )
+        if ranker is None:
+            raise ValueError("No ranker or retrieval model path is configured")
+        rankers = (str(ranker),)
+    if len(set(rankers)) != len(rankers):
+        raise ValueError("Ranker model paths must be unique")
+    return rankers
+
+
+def ranker_model_namespaces(args) -> list[argparse.Namespace]:
+    """Build isolated ranker namespaces while retaining scorer-specific settings."""
+    rankers = ranker_model_names(args)
+    if len(rankers) == 1:
+        args.ranker_model_name_or_path = rankers[0]
+        args.ranker_model_name_or_paths = rankers
+        return [args]
+    result = []
+    for ranker in rankers:
+        invocation = copy.deepcopy(args)
+        invocation.ranker_model_name_or_path = ranker
+        invocation.ranker_model_name_or_paths = (ranker,)
+        result.append(invocation)
+    return result
+
+
+def ranker_directory_name(path: str) -> str:
+    """Return a stable human-readable directory name for one ranker checkpoint."""
+    base = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(path).name).strip("-._") or "ranker"
+    fingerprint = sha256(str(path).encode("utf-8")).hexdigest()[:12]
+    return f"{base[:64]}-{fingerprint}"
+
+
+def json_configuration_value(value):
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, (tuple, list)):
+        return [json_configuration_value(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): json_configuration_value(item) for key, item in value.items()}
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    raise TypeError(f"Unsupported multi-scorer configuration value: {type(value).__name__}")
+
+
+def multi_scorer_configuration(args, *, include_rankers=True) -> dict[str, Any]:
+    """Stable configuration used to identify one comparison output directory."""
+    ignored = {
+        "local_rank", "recover_stage2",
+        "stage2_scorer", "stage2_scorers",
+        "ranker_model_name_or_path", "ranker_model_name_or_paths",
+    }
+    arguments_config = {
+        name: json_configuration_value(value)
+        for name, value in vars(args).items()
+        if name not in ignored
+    }
+    result = {
+        "multi_scorer_version": 1,
+        "stage2_scorers": list(stage2_scorer_names(args)),
+        "arguments": arguments_config,
+    }
+    if include_rankers:
+        result["ranker_model_name_or_paths"] = list(ranker_model_names(args))
+    return result
+
+
+def multi_scorer_output_path(args, *, include_rankers=True) -> Path:
+    from adaptive_views import digest
+
+    configuration = multi_scorer_configuration(args, include_rankers=include_rankers)
+    return (
+        args.output_root / args.dataset_name / args.dataset_split
+        / f"multi-{digest(configuration)[:16]}"
+    )
 
 
 def arguments(argv=None):
@@ -59,9 +184,13 @@ def arguments(argv=None):
             parser.error("--threads must be positive.")
         return args
 
+    recover_stage2 = bool(argv and argv[0] == "recover-stage2")
+    if recover_stage2:
+        argv = ["encode", *argv[1:]]
     parser = argparse.ArgumentParser(
         description=__doc__,
-        epilog="To build the sparse index separately, use index --sparse-root DIR [--threads N].",
+        epilog="Use index --sparse-root DIR to build a sparse index, or recover-stage2 "
+               "--staging-root DIR with the original encoding arguments to publish completed rank shards.",
     )
     parser.add_argument("action", nargs="?", choices=RETRIEVAL_ACTIONS, default="all",
                         help="encode writes candidate representations, prepare also builds the sparse index, "
@@ -75,6 +204,8 @@ def arguments(argv=None):
     parser.add_argument("--data-root", type=Path, required=True)
     parser.add_argument("--retrieval-model-name-or-path", type=Path, required=True)
     parser.add_argument("--ranker-model-name-or-path", type=Path)
+    parser.add_argument("--ranker-model-name-or-paths", type=Path, nargs="+",
+                        help="Run reranking sequentially with a space-separated list of models.")
     parser.add_argument("--local_rank", "--local-rank", dest="local_rank", type=int, default=-1,
                         help=argparse.SUPPRESS)
     parser.add_argument("--device", default="cuda", help="PyTorch device, for example cuda:0 or cpu.")
@@ -87,14 +218,24 @@ def arguments(argv=None):
     parser.add_argument("--artifact-root", type=Path, default=Path("multiview_artifacts"))
     parser.add_argument("--selection-cache-root", type=Path, default=Path("sparse_output"))
     parser.add_argument("--output-root", type=Path, default=Path("three_stage_multiview_results"))
+    parser.add_argument("--staging-root", type=Path,
+                        help="Completed .views-* staging directory used by recover-stage2.")
     parser.add_argument("--stage1-method", choices=("dense", "sparse"), default="dense")
     parser.add_argument("--stage1-depth", default=200, type=int)
     parser.add_argument("--sparse-length", default=30, type=int)
     parser.add_argument("--sparse-threads", default=16, type=int)
-    parser.add_argument("--stage2-scorer", choices=("aligned", "maxsim", *VIEW_SCORERS_WITH_WHOLE, *MEAN_SCORERS),
-                        default="aligned", help="With-whole modes include Stage 1 whole vectors. "
-                        "Mean modes average raw vectors before L2 normalization.")
-    parser.add_argument("--stage2-depth", default=20, type=int)
+    parser.add_argument("--stage2-scorer", choices=STAGE2_SCORERS,
+                        help="Run one Stage 2 multiview method. "
+                             "Use --stage2-scorers for a space-separated list.")
+    parser.add_argument("--stage2-scorers", nargs="+", choices=STAGE2_SCORERS,
+                        help="Run multiple Stage 2 multiview methods in one distributed job. "
+                             "With-whole modes include Stage 1 whole vectors. "
+                             "Mean modes average raw vectors before L2 normalization.")
+    parser.add_argument("--retrieval-order", choices=RETRIEVAL_ORDERS, default=THREE_STAGE,
+                        help="three_stage keeps whole-vector retrieval then view reranking; "
+                             "mean_first retrieves with mean_views/mean_views_with_whole and then reranks.")
+    parser.add_argument("--stage2-depth", default=20, type=int,
+                        help="three_stage second-stage depth; ignored by mean_first, which reranks RERANK_NUM.")
     parser.add_argument("--view-probability-mass-threshold", default=0.95, type=float)
     parser.add_argument("--view-selection-mode", choices=VIEW_SELECTION_MODES, default="probability_mass",
                         help="probability_mass selects a cumulative-probability prefix; "
@@ -116,11 +257,70 @@ def arguments(argv=None):
     parser.add_argument("--rerank-num", default=20, type=int)
     parser.add_argument("--rerank-batch-size", default=1, type=int)
     args = parser.parse_args(argv)
+    singular_occurrences = sum(
+        argument == "--stage2-scorer" or argument.startswith("--stage2-scorer=")
+        for argument in argv
+    )
+    plural_occurrences = sum(
+        argument == "--stage2-scorers" or argument.startswith("--stage2-scorers=")
+        for argument in argv
+    )
+    if singular_occurrences > 1:
+        parser.error("--stage2-scorer may appear only once; use --stage2-scorers for multiple methods.")
+    if plural_occurrences > 1:
+        parser.error("--stage2-scorers may appear only once.")
+    if args.stage2_scorer is not None and args.stage2_scorers is not None:
+        parser.error("--stage2-scorer and --stage2-scorers cannot be used together.")
+    stage2_scorers = tuple(
+        args.stage2_scorers
+        or ((args.stage2_scorer,) if args.stage2_scorer is not None else ("aligned",))
+    )
+    if len(set(stage2_scorers)) != len(stage2_scorers):
+        parser.error("--stage2-scorers values must be unique.")
+    args.stage2_scorers = stage2_scorers
+    args.stage2_scorer = stage2_scorers[0]
+    ranker_singular_occurrences = sum(
+        argument == "--ranker-model-name-or-path"
+        or argument.startswith("--ranker-model-name-or-path=")
+        for argument in argv
+    )
+    ranker_plural_occurrences = sum(
+        argument == "--ranker-model-name-or-paths"
+        or argument.startswith("--ranker-model-name-or-paths=")
+        for argument in argv
+    )
+    if ranker_singular_occurrences > 1:
+        parser.error("--ranker-model-name-or-path may appear only once; "
+                     "use --ranker-model-name-or-paths for multiple models.")
+    if ranker_plural_occurrences > 1:
+        parser.error("--ranker-model-name-or-paths may appear only once.")
+    if args.ranker_model_name_or_path is not None and args.ranker_model_name_or_paths is not None:
+        parser.error("--ranker-model-name-or-path and --ranker-model-name-or-paths "
+                     "cannot be used together.")
+    if recover_stage2 and args.staging_root is None:
+        parser.error("recover-stage2 requires --staging-root.")
+    if recover_stage2 and len(stage2_scorers) != 1:
+        parser.error("recover-stage2 requires exactly one Stage 2 scorer.")
+    args.recover_stage2 = recover_stage2
     will_rerank = args.action in ("all", "search") and not args.stop_after_stage2
-    if not 0 < args.stage2_depth <= args.stage1_depth:
-        parser.error("Require 0 < --stage2-depth <= --stage1-depth.")
-    if will_rerank and not 0 < args.rerank_num <= args.stage2_depth:
-        parser.error("Require 0 < --rerank-num <= --stage2-depth.")
+    mean_first = args.retrieval_order == MEAN_FIRST
+    if mean_first:
+        if any(scorer not in MEAN_SCORERS for scorer in stage2_scorers):
+            parser.error("--retrieval-order mean_first requires every Stage 2 scorer "
+                         "to be mean_views or mean_views_with_whole.")
+        if args.stage1_method != "dense":
+            parser.error("--retrieval-order mean_first supports dense retrieval only.")
+        if args.stop_after_stage2:
+            parser.error("--stop-after-stage2 is incompatible with --retrieval-order mean_first.")
+        if args.stage1_depth < 1:
+            parser.error("Require positive --stage1-depth for mean_first.")
+        if will_rerank and not 0 < args.rerank_num <= args.stage1_depth:
+            parser.error("Require 0 < --rerank-num <= --stage1-depth for mean_first.")
+    else:
+        if not 0 < args.stage2_depth <= args.stage1_depth:
+            parser.error("Require 0 < --stage2-depth <= --stage1-depth.")
+        if will_rerank and not 0 < args.rerank_num <= args.stage2_depth:
+            parser.error("Require 0 < --rerank-num <= --stage2-depth.")
     if not 0 <= args.view_probability_mass_threshold <= 1:
         parser.error("--view-probability-mass-threshold must be in [0, 1].")
     if args.view_selection_mode == "all" and not args.use_hierarchical_views:
@@ -133,11 +333,31 @@ def arguments(argv=None):
         parser.error("Batch sizes, sparse length and threads must be positive; token budget must be nonnegative.")
     if will_rerank and args.rerank_batch_size < 1:
         parser.error("--rerank-batch-size must be positive.")
-
-    for name in ("data_root", "retrieval_model_name_or_path", "artifact_root", "selection_cache_root", "output_root"):
+    for name in (
+        "data_root", "retrieval_model_name_or_path", "artifact_root",
+        "selection_cache_root", "output_root",
+    ):
         value = getattr(args, name)
         if value is not None:
             setattr(args, name, value.expanduser().resolve())
+    if args.staging_root is not None:
+        args.staging_root = absolute_path_without_resolving(args.staging_root)
+    ranker_values = args.ranker_model_name_or_paths or (
+        (args.ranker_model_name_or_path,)
+        if args.ranker_model_name_or_path is not None
+        else (args.retrieval_model_name_or_path,)
+    )
+    resolved_rankers = []
+    for path in ranker_values:
+        if not isinstance(path, Path):
+            parser.error("Ranker model paths must be local filesystem paths.")
+        resolved_rankers.append(str(Path(str(path)).expanduser().resolve()))
+    ranker_paths = tuple(resolved_rankers)
+    ranker_keys = {os.path.normcase(path) for path in ranker_paths}
+    if len(ranker_keys) != len(ranker_paths):
+        parser.error("--ranker-model-name-or-paths values must resolve to unique paths.")
+    args.ranker_model_name_or_paths = ranker_paths
+    args.ranker_model_name_or_path = ranker_paths[0]
     args.task_type = TASKS[args.dataset_name]
     allowed_queries = QUERY_TYPES[args.task_type]
     args.query_type = args.query_type or allowed_queries[0]
@@ -157,8 +377,6 @@ def arguments(argv=None):
             if not text_candidates:
                 parser.error("--modify-type modify_single requires image-to-text or image-text-to-text retrieval.")
 
-        ranker_path = args.ranker_model_name_or_path or args.retrieval_model_name_or_path
-        args.ranker_model_name_or_path = str(ranker_path.expanduser().resolve())
         args.ranker_dtype = args.dtype
         args.ranker_device_map = "none" if args.device == "cpu" else args.device
         args.ranker_llava_image_mode = args.llava_image_mode
@@ -194,6 +412,24 @@ def batch_jobs(argv, env=None):
 
     project = Path.cwd()
     root = resolved_path(env.get("CHECKPOINT_ROOT") or "/root/gpufree-share/checkpoints", project, "CHECKPOINT_ROOT")
+    explicit_ranker_args = any(
+        argument == "--ranker-model-name-or-path"
+        or argument.startswith("--ranker-model-name-or-path=")
+        or argument == "--ranker-model-name-or-paths"
+        or argument.startswith("--ranker-model-name-or-paths=")
+        for argument in shared_args
+    )
+    ranker_family_value = env.get("RANKER_FAMILY") or env.get("RANKER_FAMILIES", "")
+    ranker_families = tuple(family.lower() for family in ranker_family_value.split())
+    if len(set(ranker_families)) != len(ranker_families):
+        raise ValueError(f"Duplicate ranker families: {ranker_families}")
+    unsupported_rankers = [family for family in ranker_families if family not in CHECKPOINTS]
+    if unsupported_rankers:
+        raise ValueError(
+            f"Unsupported RANKER_FAMILIES: {unsupported_rankers}; "
+            f"choose from {', '.join(CHECKPOINTS)}"
+        )
+    global_rankers = tuple(env.get("RANKER_MODEL_PATHS", "").split())
     jobs = []
     for family in families:
         suffix = family.upper()
@@ -201,8 +437,31 @@ def batch_jobs(argv, env=None):
             env.get("MODEL_PATH") or env.get(f"MODEL_PATH_{suffix}") or str(root / CHECKPOINTS[family]),
             project, f"MODEL_PATH_{suffix}",
         )
-        ranker = env.get("RANKER_MODEL_PATH") or env.get(f"RANKER_MODEL_PATH_{suffix}")
-        ranker_args = ["--ranker-model-name-or-path", ranker] if ranker else []
+        ranker_args = []
+        if not explicit_ranker_args:
+            if ranker_families:
+                resolved_rankers = [
+                    str(resolved_path(
+                        env.get(f"RANKER_PATH_{family.upper()}")
+                        or str(root / CHECKPOINTS[family]),
+                        project,
+                        f"RANKER_PATH_{family.upper()}",
+                    ))
+                    for family in ranker_families
+                ]
+                ranker_args = [
+                    "--ranker-model-name-or-paths",
+                    *resolved_rankers,
+                ]
+            elif global_rankers:
+                resolved_rankers = [
+                    str(resolved_path(ranker, project, "RANKER_MODEL_PATHS"))
+                    for ranker in global_rankers
+                ]
+                ranker_args = ["--ranker-model-name-or-paths", *resolved_rankers]
+            else:
+                ranker = env.get("RANKER_MODEL_PATH") or env.get(f"RANKER_MODEL_PATH_{suffix}")
+                ranker_args = ["--ranker-model-name-or-path", ranker] if ranker else []
         for dataset in datasets:
             task = TASKS[dataset]
             query_types = ir_directions if task == "ir" else QUERY_TYPES[task]
@@ -464,6 +723,63 @@ def write_ids(path, records):
     (path / "ids.json").write_text(json.dumps([record["id"] for record in records], ensure_ascii=False), encoding="utf-8")
 
 
+def rank_shard_paths(path, filename, *, world=None):
+    stem = Path(filename).stem
+    pattern = re.compile(rf"^{re.escape(stem)}_rank(\d{{4}})\.npy$")
+    ranked = []
+    for shard_path in path.glob(f"{stem}_rank*.npy"):
+        match = pattern.match(shard_path.name)
+        if match is None:
+            raise ValueError(f"Invalid rank shard filename: {shard_path.name}")
+        ranked.append((int(match.group(1)), shard_path))
+    ranked.sort()
+    ranks = [rank for rank, _ in ranked]
+    if not ranked or ranks != list(range(len(ranked))):
+        raise ValueError(f"Expected contiguous {stem} rank shards, found ranks={ranks}")
+    if world is not None and len(ranked) != world:
+        raise ValueError(f"Expected {world} {stem} rank shards, found {len(ranked)}")
+    return [shard_path for _, shard_path in ranked]
+
+
+def load_rank_shards(path, filename, shape, dtype, *, world=None, total_rows=None):
+    shards = []
+    row_shape = tuple(shape[1:])
+    try:
+        for rank, shard_path in enumerate(rank_shard_paths(path, filename, world=world)):
+            shard = np.load(shard_path, mmap_mode="r", allow_pickle=False)
+            expected_rows = None
+            if world is not None and total_rows is not None:
+                start = total_rows * rank // world
+                end = total_rows * (rank + 1) // world
+                expected_rows = end - start
+            expected_shape = (
+                (expected_rows, *row_shape) if expected_rows is not None else
+                (shard.shape[0], *row_shape)
+            )
+            if shard.ndim != len(shape) or shard.shape != expected_shape or shard.dtype != np.dtype(dtype):
+                raise ValueError(
+                    f"Expected {shard_path.name} with dtype={np.dtype(dtype)} and shape={expected_shape}, "
+                    f"got dtype={shard.dtype} and shape={shard.shape}"
+                )
+            shards.append(shard)
+    except Exception:
+        close_rank_shards(shards)
+        raise
+    if sum(shard.shape[0] for shard in shards) != shape[0]:
+        raise ValueError(
+            f"Rank shards for {filename} contain {sum(shard.shape[0] for shard in shards)} rows; "
+            f"expected {shape[0]}"
+        )
+    return shards
+
+
+def close_rank_shards(shards):
+    for shard in shards:
+        mmap = getattr(shard, "_mmap", None)
+        if mmap is not None:
+            mmap.close()
+
+
 def encode_stage1_batch(encoder, batch, dimension, *, keep_raw):
     shape = (len(batch), dimension)
     if keep_raw:
@@ -550,26 +866,13 @@ def finalize_stage1(path, records, dimension, *, keep_raw=False, sparse=False, w
         if world == 1:
             write_ids(path, records)
             return
-        vectors = np.lib.format.open_memmap(
-            path / "whole_raw.npy", mode="w+", dtype=np.float32,
-            shape=(len(records), dimension),
+        shards = load_rank_shards(
+            path, "whole_raw.npy", (len(records), dimension), np.float32,
+            world=world, total_rows=len(records),
         )
-        try:
-            for rank in range(world):
-                start = len(records) * rank // world
-                end = len(records) * (rank + 1) // world
-                shard_name = f"whole_raw_rank{rank:04d}.npy"
-                shard = np.load(path / shard_name, mmap_mode="r", allow_pickle=False)
-                if shard.shape != (end - start, dimension):
-                    raise ValueError(f"Invalid Stage 1 raw shard shape for rank {rank}: {shard.shape}")
-                vectors[start:end] = shard
-                del shard
-            vectors.flush()
-        finally:
-            del vectors
-        for rank in range(world):
-            (path / f"whole_raw_rank{rank:04d}.npy").unlink(missing_ok=True)
+        close_rank_shards(shards)
         write_ids(path, records)
+        print(f"Stage 1 raw artifact finalized with {world} rank shards: {path}", flush=True)
 
 
 def is_sparse_encoding(config):
@@ -656,26 +959,13 @@ def finalize_stage2(path, records, dimension, pooled, view_count, world):
     base_filename = "view_sums" if pooled else "views"
     dtype = np.float32 if pooled else np.float16
     row_shape = (dimension,) if pooled else (view_count, dimension)
-    vectors = np.lib.format.open_memmap(
-        path / f"{base_filename}.npy", mode="w+", dtype=dtype,
-        shape=(len(records), *row_shape),
+    shards = load_rank_shards(
+        path, f"{base_filename}.npy", (len(records), *row_shape), dtype,
+        world=world, total_rows=len(records),
     )
-    try:
-        for rank in range(world):
-            start = len(records) * rank // world
-            end = len(records) * (rank + 1) // world
-            shard_path = path / f"{base_filename}_rank{rank:04d}.npy"
-            shard = np.load(shard_path, mmap_mode="r", allow_pickle=False)
-            if shard.shape != (end - start, *row_shape):
-                raise ValueError(f"Invalid Stage 2 shard shape for rank {rank}: {shard.shape}")
-            vectors[start:end] = shard
-            del shard
-        vectors.flush()
-    finally:
-        del vectors
-    for rank in range(world):
-        (path / f"{base_filename}_rank{rank:04d}.npy").unlink(missing_ok=True)
+    close_rank_shards(shards)
     write_ids(path, records)
+    print(f"Stage 2 artifact finalized with {world} rank shards: {path}", flush=True)
 
 
 def all_hierarchical_views_selection():
@@ -799,6 +1089,56 @@ def _query_shard(queries, context):
     return queries[context.rank::context.world_size]
 
 
+def query_progress_label(stage, rank, world):
+    label = f"{stage} queries"
+    return f"{label} rank={rank}/{world}" if world > 1 else label
+
+
+def query_progress(total, stage, rank, world):
+    from tqdm import tqdm
+
+    return tqdm(
+        total=total,
+        desc=query_progress_label(stage, rank, world),
+        unit="query",
+        dynamic_ncols=True,
+    )
+
+
+class QueryProgressObserver:
+    """Adapt reranker query iteration to a stage-labelled tqdm bar."""
+
+    def __init__(self, stage, rank, world):
+        self.description = query_progress_label(stage, rank, world)
+
+    def progress(
+        self, items, *, total, total_items, item_count, progress_factory, desc, unit,
+    ):
+        del total, desc
+        with progress_factory(
+            total=total_items,
+            desc=self.description,
+            unit=unit,
+            dynamic_ncols=True,
+        ) as progress:
+            for item in items:
+                yield item
+                progress.update(item_count(item))
+
+    def iterate(self, items, *, total_items, item_count):
+        from tqdm import tqdm
+
+        yield from self.progress(
+            items,
+            total=total_items,
+            total_items=total_items,
+            item_count=item_count,
+            progress_factory=tqdm,
+            desc=self.description,
+            unit="item",
+        )
+
+
 def _max_stage_seconds(seconds, context):
     if not context.is_distributed:
         return seconds
@@ -809,7 +1149,18 @@ def _max_stage_seconds(seconds, context):
     return max(value for value in values if value is not None)
 
 
-def recall_stage1(args, path, encoder, queries, corpus_ids, dimension, *, keep_raw=False):
+def synchronize_multi_scorers(context):
+    """Keep every rank on the same scorer before starting the next one."""
+    if context.is_distributed:
+        import torch.distributed as dist
+
+        dist.barrier()
+
+
+def recall_stage1(
+    args, path, encoder, queries, corpus_ids, dimension, *,
+    keep_raw=False, rank=0, world=1,
+):
     import three_stage_retrieval_pipeline_adaptive_views as api
 
     ids = [query["id"] for query in queries]
@@ -831,12 +1182,26 @@ def recall_stage1(args, path, encoder, queries, corpus_ids, dimension, *, keep_r
                 f'Run index --sparse-root "{path}", or use prepare or all.'
             )
         topics = {}
-        for batch in batches(queries, args.retrieval_batch_size):
-            topics.update((row["id"], api._vector_to_topic(vector))
-                          for row, vector in zip(batch, encode(batch), strict=True))
-        run = api.retrieve_sparse_topics_from_lucene(
-            index, topics, ids, args.stage1_depth, args.sparse_threads,
-        )
+        with query_progress(len(queries), "Stage 1", rank, world) as progress:
+            for batch in batches(queries, args.retrieval_batch_size):
+                topics.update((row["id"], api._vector_to_topic(vector))
+                              for row, vector in zip(batch, encode(batch), strict=True))
+                progress.update(len(batch))
+        if ids:
+            from tqdm import tqdm
+
+            with tqdm(
+                total=None,
+                desc=query_progress_label("Stage 1 Lucene search", rank, world),
+                unit="query",
+                dynamic_ncols=True,
+            ) as progress:
+                run = api.retrieve_sparse_topics_from_lucene(
+                    index, topics, ids, args.stage1_depth, args.sparse_threads,
+                )
+                progress.update(len(ids))
+        else:
+            run = {}
         return run, raw_queries
     from dense_search import load_dense_index, search_batch
 
@@ -844,9 +1209,11 @@ def recall_stage1(args, path, encoder, queries, corpus_ids, dimension, *, keep_r
     if lookup != corpus_ids:
         raise ValueError("Stage 1 dense candidate IDs do not match the current corpus")
     run = {}
-    for batch in batches(queries, args.retrieval_batch_size):
-        values = encode(batch)
-        run.update(search_batch(index, values, lookup, [row["id"] for row in batch], args.stage1_depth))
+    with query_progress(len(queries), "Stage 1", rank, world) as progress:
+        for batch in batches(queries, args.retrieval_batch_size):
+            values = encode(batch)
+            run.update(search_batch(index, values, lookup, [row["id"] for row in batch], args.stage1_depth))
+            progress.update(len(batch))
     return run, raw_queries
 
 
@@ -859,14 +1226,66 @@ def score_views(query, candidates, scorer):
     raise ValueError(f"Unknown Stage 2 scorer: {scorer}")
 
 
+class ShardedCorpusVectors:
+    """Read global corpus rows from rank shards without merging them."""
+
+    def __init__(self, shards):
+        if not shards:
+            raise ValueError("Sharded corpus vectors require at least one shard")
+        self.shards = tuple(shards)
+        self.dtype = self.shards[0].dtype
+        self.row_shape = tuple(self.shards[0].shape[1:])
+        self.starts = np.cumsum([0, *(shard.shape[0] for shard in self.shards[:-1])])
+        self.lengths = np.asarray([shard.shape[0] for shard in self.shards])
+        self.shape = (sum(self.lengths.tolist()), *self.row_shape)
+
+    def __len__(self):
+        return self.shape[0]
+
+    def close(self):
+        close_rank_shards(self.shards)
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def __getitem__(self, key):
+        scalar = not isinstance(key, slice) and np.asarray(key).ndim == 0
+        if isinstance(key, slice):
+            indices = np.arange(self.shape[0], dtype=np.int64)[key]
+        else:
+            indices = np.atleast_1d(np.asarray(key, dtype=np.int64))
+        if indices.ndim != 1:
+            raise TypeError("Corpus vector indices must be one-dimensional")
+        indices = np.where(indices < 0, indices + self.shape[0], indices)
+        if ((indices < 0) | (indices >= self.shape[0])).any():
+            raise IndexError("Corpus vector index out of range")
+        result = np.empty((len(indices), *self.row_shape), dtype=self.dtype)
+        for shard, start, length in zip(self.shards, self.starts, self.lengths, strict=True):
+            end = start + length
+            mask = (indices >= start) & (indices < end)
+            if mask.any():
+                result[mask] = shard[indices[mask] - start]
+        return result[0] if scalar else result
+
+
 def load_corpus_vectors(path, filename, corpus_ids, shape, dtype):
     ids = json.loads((path / "ids.json").read_text(encoding="utf-8"))
     if ids != corpus_ids:
         raise ValueError(f"Candidate IDs for {path / filename} do not match the current corpus")
-    vectors = np.load(path / filename, mmap_mode="r", allow_pickle=False)
-    if vectors.shape != shape or vectors.dtype != dtype:
-        raise ValueError(f"Expected {path / filename} to have dtype {np.dtype(dtype)} and shape {shape}")
-    return vectors
+    global_path = path / filename
+    if global_path.is_file():
+        vectors = np.load(global_path, mmap_mode="r", allow_pickle=False)
+        if vectors.shape != shape or vectors.dtype != dtype:
+            raise ValueError(f"Expected {global_path} to have dtype={np.dtype(dtype)} and shape={shape}")
+        return vectors
+    shard_paths = rank_shard_paths(path, filename)
+    return ShardedCorpusVectors(load_rank_shards(
+        path, filename, shape, dtype,
+        world=len(shard_paths), total_rows=shape[0],
+    ))
 
 
 def normalized_rows(vectors, ids, label):
@@ -881,8 +1300,146 @@ def normalized_means(sums, count, ids, kind):
     return normalized_rows(sums / np.float32(count), ids, f"the mean for {kind}")
 
 
+def mean_vectors(view_sums, whole_vectors, selected_count, ids, kind) -> np.ndarray:
+    """Normalize the exact component mean used by the existing pooled scorer."""
+    vectors = np.asarray(view_sums, dtype=np.float32)
+    count = int(selected_count)
+    if count < 1:
+        raise ValueError("Mean retrieval requires at least one selected view")
+    if whole_vectors is not None:
+        whole_vectors = np.asarray(whole_vectors, dtype=np.float32)
+        if whole_vectors.shape != vectors.shape:
+            raise ValueError(
+                f"Whole-vector shape {whole_vectors.shape} differs from view-sum shape {vectors.shape}"
+            )
+        vectors = vectors + whole_vectors
+        count += 1
+    if vectors.shape[0] != len(ids):
+        raise ValueError(f"Mean vectors {vectors.shape[0]} do not align with {len(ids)} IDs")
+    return normalized_means(vectors, count, ids, kind)
+
+
+def build_mean_index(
+    path: Path,
+    stage2_path: Path,
+    whole_path: Path | None,
+    corpus_ids: list[str],
+    dimension: int,
+    selected_count: int,
+    rank: int,
+    world: int,
+) -> None:
+    """Write one normalized corpus-mean shard for the distributed rank."""
+    shape = (len(corpus_ids), dimension)
+    view_sums = load_corpus_vectors(stage2_path, "view_sums.npy", corpus_ids, shape, np.float32)
+    whole_vectors = None
+    if whole_path is not None:
+        whole_vectors = load_corpus_vectors(whole_path, "whole_raw.npy", corpus_ids, shape, np.float32)
+    start = len(corpus_ids) * rank // world
+    end = len(corpus_ids) * (rank + 1) // world
+    local_ids = corpus_ids[start:end]
+    vectors = mean_vectors(
+        view_sums[start:end],
+        None if whole_vectors is None else whole_vectors[start:end],
+        selected_count,
+        local_ids,
+        "corpus",
+    )
+    filename = f"corpus_rank{rank:08d}.pkl"
+    with (path / filename).open("wb") as stream:
+        pickle.dump((vectors, local_ids), stream)
+
+
+def finalize_mean_index(path: Path, corpus_ids: list[str], world: int) -> None:
+    expected = [path / f"corpus_rank{rank:08d}.pkl" for rank in range(world)]
+    actual = sorted(path.glob("corpus_*.pkl"))
+    if actual != expected:
+        raise ValueError(f"Expected {world} completed mean-index shards, found {len(actual)}")
+    write_ids(path, [{"id": identifier} for identifier in corpus_ids])
+
+
+def encode_mean_query_batch(args, aspect, whole, batch, dimension) -> np.ndarray:
+    ids = [row["id"] for row in batch]
+    view_sums = encode_stage2_batch(aspect, batch, dimension, pooled=True)
+    whole_vectors = None
+    if args.stage2_scorer == MEAN_WITH_WHOLE:
+        _, whole_vectors = encode_stage1_batch(whole, batch, dimension, keep_raw=True)
+    return mean_vectors(view_sums, whole_vectors, len(aspect.selected), ids, "query")
+
+
+def recall_mean_stage1(
+    args, path, aspect, whole, queries, corpus_ids, dimension, *,
+    rank=0, world=1,
+):
+    """Retrieve the complete corpus with normalized mean vectors."""
+    from dense_search import load_dense_index, search_batch
+
+    index, lookup, resources = load_dense_index(path, dimension)
+    if lookup != corpus_ids:
+        raise ValueError("Stage 1 mean candidate IDs do not match the current corpus")
+    run = {}
+    with query_progress(len(queries), "Stage 1", rank, world) as progress:
+        for batch in batches(queries, args.retrieval_batch_size):
+            values = encode_mean_query_batch(args, aspect, whole, batch, dimension)
+            run.update(search_batch(
+                index, values, lookup, [row["id"] for row in batch], args.stage1_depth,
+            ))
+            progress.update(len(batch))
+    return run
+
+
+def mean_index_configuration(
+    config: dict[str, Any],
+    scorer: str,
+    selected_count: int,
+    views_artifact_fingerprint: str,
+    whole_artifact_fingerprint: str | None,
+) -> dict[str, Any]:
+    result = dict(
+        config,
+        mean_index_version=1,
+        retrieval_order=MEAN_FIRST,
+        scorer=scorer,
+        selected_count=selected_count,
+        representation="l2_normalized_component_mean",
+        views_artifact_fingerprint=views_artifact_fingerprint,
+    )
+    if whole_artifact_fingerprint is not None:
+        result["whole_artifact_fingerprint"] = whole_artifact_fingerprint
+    return result
+
+
+def mean_first_metadata(
+    config: dict[str, Any],
+    *,
+    mean_index_path: Path,
+    views_path: Path,
+    whole_path: Path | None,
+    selection: dict[str, Any],
+    scorer: str,
+    stage1_depth: int,
+    device: str,
+    retrieval_batch_size: int,
+) -> dict[str, Any]:
+    result = dict(
+        config,
+        retrieval_order=MEAN_FIRST,
+        stage1_scorer=scorer,
+        stage1_artifact=str(mean_index_path),
+        views_artifact=str(views_path),
+        selection=selection,
+        stage1_depth=stage1_depth,
+        device=device,
+        retrieval_batch_size=retrieval_batch_size,
+        sparse_threads=None,
+    )
+    if whole_path is not None:
+        result["whole_raw_artifact"] = str(whole_path)
+    return result
+
+
 def rank_stage2(args, stage1, path, encoder, queries, corpus_ids, dimension, *,
-                whole_path=None, whole_queries=None):
+                whole_path=None, whole_queries=None, rank=0, world=1):
     from three_stage_retrieval_pipeline_adaptive_views import _top_ids
 
     view_count = len(encoder.selected)
@@ -902,37 +1459,39 @@ def rank_stage2(args, stage1, path, encoder, queries, corpus_ids, dimension, *,
 
     rankings = {query["id"]: {} for query in queries}
     nonempty = [query for query in queries if stage1[query["id"]]]
-    for batch in batches(nonempty, args.retrieval_batch_size):
-        vectors = encode_stage2_batch(encoder, batch, dimension, pooled=pooled)
-        for query, vector in zip(batch, vectors, strict=True):
-            qid = query["id"]
-            docs = _top_ids(stage1[qid], args.stage1_depth)
-            missing = next((doc for doc in docs if doc not in offsets), None)
-            if missing is not None:
-                raise ValueError(f"Stage 1 candidate {missing!r} has no view vectors for query {qid!r}")
-            rows = [offsets[doc] for doc in docs]
-            block = candidates[rows].astype(np.float32, copy=False)
-            if pooled:
-                count = view_count
-                if whole_candidates is not None:
-                    block += whole_candidates[rows]
-                    vector = vector + whole_queries[qid]
-                    count += 1
-                pooled_query = normalized_means(vector[None], count, [qid], "query")[0]
-                pooled_candidates = normalized_means(block, count, docs, "candidate")
-                scores = pooled_candidates @ pooled_query
-            else:
-                checked_vectors(block, (len(docs), *shape[1:]))
-                # Renormalize after decoding float16 so both scores are cosine similarities.
-                block /= np.linalg.norm(block, axis=-1, keepdims=True)
-                if whole_candidates is not None:
-                    whole_block = normalized_rows(whole_candidates[rows], docs, "the whole vector for candidate")
-                    whole_query = normalized_rows(whole_queries[qid][None], [qid], "the whole vector for query")
-                    block = np.concatenate((block, whole_block[:, None]), axis=1)
-                    vector = np.concatenate((vector, whole_query), axis=0)
-                scores = score_views(vector, block, view_scorer)
-            order = np.argsort(-scores, kind="stable")[:args.stage2_depth]
-            rankings[qid] = {docs[index]: float(scores[index]) for index in order}
+    with query_progress(len(nonempty), "Stage 2", rank, world) as progress:
+        for batch in batches(nonempty, args.retrieval_batch_size):
+            vectors = encode_stage2_batch(encoder, batch, dimension, pooled=pooled)
+            for query, vector in zip(batch, vectors, strict=True):
+                qid = query["id"]
+                docs = _top_ids(stage1[qid], args.stage1_depth)
+                missing = next((doc for doc in docs if doc not in offsets), None)
+                if missing is not None:
+                    raise ValueError(f"Stage 1 candidate {missing!r} has no view vectors for query {qid!r}")
+                rows = [offsets[doc] for doc in docs]
+                block = candidates[rows].astype(np.float32, copy=False)
+                if pooled:
+                    count = view_count
+                    if whole_candidates is not None:
+                        block += whole_candidates[rows]
+                        vector = vector + whole_queries[qid]
+                        count += 1
+                    pooled_query = normalized_means(vector[None], count, [qid], "query")[0]
+                    pooled_candidates = normalized_means(block, count, docs, "candidate")
+                    scores = pooled_candidates @ pooled_query
+                else:
+                    checked_vectors(block, (len(docs), *shape[1:]))
+                    # Renormalize after decoding float16 so both scores are cosine similarities.
+                    block /= np.linalg.norm(block, axis=-1, keepdims=True)
+                    if whole_candidates is not None:
+                        whole_block = normalized_rows(whole_candidates[rows], docs, "the whole vector for candidate")
+                        whole_query = normalized_rows(whole_queries[qid][None], [qid], "the whole vector for query")
+                        block = np.concatenate((block, whole_block[:, None]), axis=1)
+                        vector = np.concatenate((vector, whole_query), axis=0)
+                    scores = score_views(vector, block, view_scorer)
+                order = np.argsort(-scores, kind="stable")[:args.stage2_depth]
+                rankings[qid] = {docs[index]: float(scores[index]) for index in order}
+            progress.update(len(batch))
     return rankings
 
 
@@ -998,9 +1557,124 @@ def corpus_config(args, records, model_identity, dimension):
                 corpus_modality=modality, corpus=digest(contents))
 
 
-def retrieve(args, distributed_context=None) -> dict[str, Any] | None:
+def aspect_artifact_configuration(
+    config,
+    family,
+    selection,
+    task_type,
+    tbpr_type,
+    view_position_mode,
+    *,
+    pooled,
+):
+    from adaptive_view_encoding import TBPR_PROMPT_5
+
+    view_prompt_type = TBPR_PROMPT_5 if task_type == "tbpr" and tbpr_type == "type" else None
+    result = dict(
+        config,
+        views=selection["selected"],
+        views_fingerprint=selection["views_fingerprint"],
+    )
+    if view_prompt_type is not None:
+        result["view_prompt_type"] = view_prompt_type
+    if view_position_mode != DEFAULT_VIEW_POSITION_MODE and family in TARGET_LLAVA_FAMILIES:
+        result["view_position_mode"] = view_position_mode
+    if pooled:
+        result["representation"] = "raw_view_sum_fp32"
+    return result, view_prompt_type
+
+
+def recover_stage2_artifact(
+    staging_root: Path,
+    final_root: Path,
+    records,
+    dimension,
+    view_count,
+    pooled,
+    configuration,
+):
+    from adaptive_views import atomic_json
+
+    raw_staging = staging_root.expanduser()
+    if raw_staging.is_symlink():
+        raise ValueError(f"Staging root must not be a symbolic link: {raw_staging}")
+    staging = raw_staging.resolve()
+    final = final_root.expanduser().resolve()
+    if not staging.is_dir():
+        raise ValueError(f"Staging root must be a real directory: {staging}")
+    if staging.parent != final.parent:
+        raise ValueError(f"Staging and final artifact must share a parent directory: {staging} vs {final}")
+    if final.exists():
+        raise FileExistsError(f"Final Stage 2 artifact already exists: {final}")
+    base_filename = "view_sums" if pooled else "views"
+    dtype = np.float32 if pooled else np.float16
+    row_shape = (dimension,) if pooled else (view_count, dimension)
+    shard_paths = rank_shard_paths(staging, f"{base_filename}.npy")
+    shards = load_rank_shards(
+        staging, f"{base_filename}.npy", (len(records), *row_shape), dtype,
+        world=len(shard_paths), total_rows=len(records),
+    )
+    close_rank_shards(shards)
+    partial_global = staging / f"{base_filename}.npy"
+    if partial_global.exists():
+        archived_partial = staging / f"{base_filename}.partial.npy"
+        if archived_partial.exists():
+            raise FileExistsError(f"Partial artifact backup already exists: {archived_partial}")
+        partial_global.rename(archived_partial)
+        print(f"Preserved interrupted global artifact: {archived_partial}", flush=True)
+    write_ids(staging, records)
+    atomic_json(staging / "manifest.json", configuration)
+    staging.rename(final)
+    print(
+        f"Recovered Stage 2 artifact: {final} "
+        f"({len(shard_paths)} rank shards, rows={len(records)})",
+        flush=True,
+    )
+    return final
+
+
+def recover_stage2(args):
     import adaptive_views as views
-    from adaptive_view_encoding import AdaptiveEncoder, TBPR_PROMPT_5
+    from qwen_vl_pipeline import corpus_kind, dataset_records
+    import three_stage_retrieval_pipeline_adaptive_views as api
+
+    dataset = api.build_dataset(args)
+    records = dataset_records(dataset, args.task_type, corpus_kind(args.task_type, args.query_type))
+    for record in records:
+        record["id"] = api._normalise_id(record["id"])
+        record["text"] = api._plain_text(record.get("text", ""))
+    ids = [record["id"] for record in records]
+    if not ids or not all(ids) or len(set(ids)) != len(ids):
+        raise ValueError("Recovery corpus IDs must be nonempty and unique")
+    model, processor, family = load_encoder(args)
+    identity = views.model_identity(str(args.retrieval_model_name_or_path), model.config, processor, dtype=args.dtype)
+    dimension = model.config.text_config.hidden_size
+    config = corpus_config(args, records, identity, dimension)
+    selection = select_views(args, model, processor, identity, prepare=False)
+    view_position_mode = normalize_view_position_mode(
+        getattr(args, "view_position_mode", DEFAULT_VIEW_POSITION_MODE)
+    )
+    pooled = args.stage2_scorer in MEAN_SCORERS
+    aspect_config, _ = aspect_artifact_configuration(
+        config, family, selection, args.task_type, args.tbpr_type, view_position_mode,
+        pooled=pooled,
+    )
+    fingerprint = views.digest(aspect_config)[:16]
+    staging = args.staging_root
+    if not staging.name.startswith(f".views-{fingerprint}-"):
+        raise ValueError(
+            f"Staging directory {staging} does not match reconstructed artifact fingerprint {fingerprint}; "
+            "use the original dataset, model, prompts, selection and position settings"
+        )
+    final = args.artifact_root / args.dataset_name / f"views-{fingerprint}"
+    return recover_stage2_artifact(
+        staging, final, records, dimension, len(selection["selected"]), pooled, aspect_config,
+    )
+
+
+def retrieve(args, distributed_context=None) -> dict[str, Any]:
+    import adaptive_views as views
+    from adaptive_view_encoding import AdaptiveEncoder
     from qwen_vl_pipeline import corpus_kind, dataset_records, query_kind
     import three_stage_retrieval_pipeline_adaptive_views as api
     import torch.distributed as dist
@@ -1032,56 +1706,52 @@ def retrieve(args, distributed_context=None) -> dict[str, Any] | None:
         context,
         lambda: select_views(args, model, processor, identity, prepare=will_prepare),
     )
-    view_prompt_type = TBPR_PROMPT_5 if args.task_type == "tbpr" and args.tbpr_type == "type" else None
     view_position_mode = normalize_view_position_mode(
         getattr(args, "view_position_mode", DEFAULT_VIEW_POSITION_MODE)
     )
+    mean_first = args.retrieval_order == MEAN_FIRST
     keep_raw = args.stage2_scorer in WHOLE_SCORERS
     pooled = args.stage2_scorer in MEAN_SCORERS
     world_size = context.world_size
     local_records, _, _ = record_shard(records, context.rank, world_size)
-    whole_config = dict(
-        config,
-        method=args.stage1_method,
-        sparse_length=args.sparse_length if whole.sparse else None,
-    )
-    if keep_raw:
-        whole_config["stores_raw_whole"] = True
-    stage1_path = distributed_artifact(
-        context,
-        args.artifact_root / args.dataset_name
-        / f"whole-{args.stage1_method}-{views.digest(whole_config)[:16]}",
-        whole_config,
-        prepare=will_prepare,
-        build=lambda path: build_stage1(
-            path, whole, local_records, dimension, keep_raw=keep_raw,
-            rank=context.rank, world=world_size,
-        ),
-        finalize=lambda path: finalize_stage1(
-            path, records, dimension, keep_raw=keep_raw, sparse=whole.sparse, world=world_size,
-        ),
-    )
+    stage1_path = None
+    whole_config = None
+    if not mean_first or args.stage2_scorer == MEAN_WITH_WHOLE:
+        whole_config = dict(
+            config,
+            method=args.stage1_method,
+            sparse_length=args.sparse_length if whole.sparse else None,
+        )
+        if keep_raw:
+            whole_config["stores_raw_whole"] = True
+        stage1_path = distributed_artifact(
+            context,
+            args.artifact_root / args.dataset_name
+            / f"whole-{args.stage1_method}-{views.digest(whole_config)[:16]}",
+            whole_config,
+            prepare=will_prepare,
+            build=lambda path: build_stage1(
+                path, whole, local_records, dimension, keep_raw=keep_raw,
+                rank=context.rank, world=world_size,
+            ),
+            finalize=lambda path: finalize_stage1(
+                path, records, dimension, keep_raw=keep_raw, sparse=whole.sparse, world=world_size,
+            ),
+        )
     aspect_model_args = SimpleNamespace(
         model_name_or_path=str(args.retrieval_model_name_or_path),
         eol_type="disassembleeol_separate", calculate_type="concat",
     )
     if view_position_mode != DEFAULT_VIEW_POSITION_MODE and family in TARGET_LLAVA_FAMILIES:
         aspect_model_args.view_position_mode = view_position_mode
+    aspect_config, view_prompt_type = aspect_artifact_configuration(
+        config, family, selection, args.task_type, args.tbpr_type, view_position_mode,
+        pooled=pooled,
+    )
     aspect = AdaptiveEncoder(model, processor, aspect_model_args, SimpleNamespace(
         dataset_name=args.dataset_name, sparse_manual=False, reps_loc="after_pad", tbpr_type=args.tbpr_type,
         view_prompt_type=view_prompt_type,
     ), args.task_type, selection)
-    aspect_config = dict(
-        config,
-        views=selection["selected"],
-        views_fingerprint=selection["views_fingerprint"],
-    )
-    if view_prompt_type is not None:
-        aspect_config["view_prompt_type"] = view_prompt_type
-    if view_position_mode != DEFAULT_VIEW_POSITION_MODE and family in TARGET_LLAVA_FAMILIES:
-        aspect_config["view_position_mode"] = view_position_mode
-    if pooled:
-        aspect_config["representation"] = "raw_view_sum_fp32"
     stage2_path = distributed_artifact(
         context,
         args.artifact_root / args.dataset_name
@@ -1096,27 +1766,75 @@ def retrieve(args, distributed_context=None) -> dict[str, Any] | None:
             path, records, dimension, pooled, len(selection["selected"]), world_size,
         ),
     )
-    if args.action in {"prepare", "all"} and whole.sparse:
+    mean_index_path = None
+    if mean_first:
+        mean_index_config = mean_index_configuration(
+            config,
+            args.stage2_scorer,
+            len(selection["selected"]),
+            views.digest(aspect_config),
+            views.digest(whole_config) if whole_config is not None else None,
+        )
+        mean_index_path = distributed_artifact(
+            context,
+            args.artifact_root / args.dataset_name
+            / f"mean-{args.stage2_scorer}-{views.digest(mean_index_config)[:16]}",
+            mean_index_config,
+            prepare=will_prepare,
+            build=lambda path: build_mean_index(
+                path, stage2_path, stage1_path, [record["id"] for record in records], dimension,
+                len(selection["selected"]), context.rank, world_size,
+            ),
+            finalize=lambda path: finalize_mean_index(
+                path, [record["id"] for record in records], world_size,
+            ),
+        )
+    if args.action in {"prepare", "all"} and whole.sparse and stage1_path is not None:
         _main_process_result(
             context,
             lambda: index_stage1(stage1_path, threads=args.sparse_threads),
         )
     corpus_ids = [record["id"] for record in records]
+    artifacts = {
+        "stage1": None if stage1_path is None else str(stage1_path),
+        "stage2": str(stage2_path),
+        "mean_index": None if mean_index_path is None else str(mean_index_path),
+    }
     if not will_search:
         if context.is_main:
-            print(f"Stage 1 artifact: {stage1_path}\nStage 2 artifact: {stage2_path}")
-            if whole.sparse and args.action == "encode":
+            if mean_first:
+                print(f"Mean Stage 1 artifact: {mean_index_path}\nViews artifact: {stage2_path}")
+                if stage1_path is not None:
+                    print(f"Whole raw artifact: {stage1_path}")
+            else:
+                print(f"Stage 1 artifact: {stage1_path}\nStage 2 artifact: {stage2_path}")
+            if stage1_path is not None and whole.sparse and args.action == "encode":
                 print(
                     f'Build index: python -B src/three_stage_retrieval_pipeline_multiview.py '
                     f'index --sparse-root "{stage1_path}"',
                 )
-        return None
+        return {"artifacts": artifacts}
 
-    metadata = dict(config, stage1_artifact=str(stage1_path), stage2_artifact=str(stage2_path),
-                    selection=selection, stage1_method=args.stage1_method, stage1_depth=args.stage1_depth,
-                    stage2_scorer=args.stage2_scorer, stage2_depth=args.stage2_depth,
-                    device=args.device, retrieval_batch_size=args.retrieval_batch_size,
-                    sparse_threads=args.sparse_threads if whole.sparse else None)
+    if mean_first:
+        if mean_index_path is None:
+            raise RuntimeError("mean_first retrieval requires a published mean-index artifact")
+        metadata = mean_first_metadata(
+            config,
+            mean_index_path=mean_index_path,
+            views_path=stage2_path,
+            whole_path=stage1_path,
+            selection=selection,
+            scorer=args.stage2_scorer,
+            stage1_depth=args.stage1_depth,
+            device=args.device,
+            retrieval_batch_size=args.retrieval_batch_size,
+        )
+    else:
+        metadata = dict(config, stage1_artifact=str(stage1_path), stage2_artifact=str(stage2_path),
+                        selection=selection, stage1_method=args.stage1_method, stage1_depth=args.stage1_depth,
+                        stage2_scorer=args.stage2_scorer, stage2_depth=args.stage2_depth,
+                        device=args.device, retrieval_batch_size=args.retrieval_batch_size,
+                        sparse_threads=args.sparse_threads if whole.sparse else None)
     if view_position_mode != DEFAULT_VIEW_POSITION_MODE and family in TARGET_LLAVA_FAMILIES:
         metadata["view_position_mode"] = view_position_mode
     if args.task_type == "tbpr":
@@ -1132,9 +1850,43 @@ def retrieve(args, distributed_context=None) -> dict[str, Any] | None:
     start = perf_counter()
     local_expected = {row["id"]: {} for row in local_queries}
 
+    if mean_first:
+        def run_local_mean_stage1():
+            local_run = recall_mean_stage1(
+                args, mean_index_path, aspect, whole, local_queries, corpus_ids, dimension,
+                rank=context.rank, world=context.world_size,
+            )
+            api._validate_query_coverage(local_expected, local_run, "Mean Stage 1 local")
+            return local_run
+
+        local_first = _collective_local_result(context, run_local_mean_stage1)
+        stage1_elapsed = _max_stage_seconds(perf_counter() - start, context)
+        first = api._gather_run(local_first, context)
+        if context.is_distributed:
+            query_counts = cast(list[int | None], [None for _ in range(context.world_size)])
+            dist.all_gather_object(query_counts, len(local_queries))
+            metadata["distributed"] = {
+                "world_size": context.world_size,
+                "per_rank_query_counts": query_counts,
+            }
+        else:
+            metadata["distributed"] = {"world_size": 1, "per_rank_query_counts": [len(local_queries)]}
+        if context.is_main:
+            api._validate_query_coverage({row["id"]: {} for row in queries}, first, "Mean Stage 1")
+        return {
+            "first": first,
+            "second": {},
+            "local_first": local_first,
+            "local_second": {},
+            "metadata": metadata,
+            "elapsed": {"stage1": stage1_elapsed},
+            "artifacts": artifacts,
+        }
+
     def run_local_stage1():
         local_run, raw_queries = recall_stage1(
             args, stage1_path, whole, local_queries, corpus_ids, dimension, keep_raw=keep_raw,
+            rank=context.rank, world=context.world_size,
         )
         api._validate_query_coverage(local_expected, local_run, "Stage 1 local")
         return local_run, raw_queries
@@ -1147,6 +1899,7 @@ def retrieve(args, distributed_context=None) -> dict[str, Any] | None:
         lambda: rank_stage2(
             args, local_first, stage2_path, aspect, local_queries, corpus_ids, dimension,
             whole_path=stage1_path if keep_raw else None, whole_queries=whole_queries,
+            rank=context.rank, world=context.world_size,
         ),
     )
     stage2_elapsed = _max_stage_seconds(perf_counter() - start, context)
@@ -1166,10 +1919,282 @@ def retrieve(args, distributed_context=None) -> dict[str, Any] | None:
     return {
         "first": first,
         "second": second,
+        "local_first": local_first,
         "local_second": local_second,
         "metadata": metadata,
         "elapsed": {"stage1": stage1_elapsed, "stage2": stage2_elapsed},
+        "artifacts": artifacts,
     }
+
+
+def _write_multiscorer_recall(output: Path, reports, k_values, *, include_ranker):
+    from adaptive_views import atomic_json
+    import three_stage_retrieval_pipeline_adaptive_views as api
+
+    atomic_json(output / "recall_metrics.json", reports)
+    columns = (
+        "stage2_scorer",
+        *(("ranker_model_name_or_path",) if include_ranker else ()),
+        "stage", "variant", "category",
+        "query_count", "min_candidates", "max_candidates",
+    )
+    table = (
+        {
+            **{key: row[key] for key in columns},
+            **{f"R@{k}": row["recall"][str(k)] for k in k_values},
+        }
+        for row in reports
+    )
+    api._write_metrics_csv(
+        output / "recall_metrics.csv",
+        table,
+        [*columns, *(f"R@{k}" for k in k_values)],
+    )
+
+
+def _result_output_dir(args, result, output_parent, *, multi_scorers, multi_rankers):
+    from adaptive_views import digest
+
+    if not multi_scorers and not multi_rankers:
+        return (
+            args.output_root / args.dataset_name / args.dataset_split
+            / digest(result["metadata"])[:16]
+        )
+    if output_parent is None:
+        raise ValueError("Multi-run output requires a parent directory")
+    result_dir = output_parent
+    if multi_scorers:
+        result_dir /= args.stage2_scorer
+    if multi_rankers:
+        result_dir /= ranker_directory_name(args.ranker_model_name_or_path)
+    return result_dir
+
+
+def _run_ranker(
+    args,
+    context,
+    result,
+    common_stages,
+    evaluation,
+    *,
+    output_dir,
+    multiple,
+    multi_rankers,
+):
+    """Run one reranker over an already completed retrieval result."""
+    from adaptive_views import atomic_json
+    import three_stage_retrieval_pipeline_adaptive_views as api
+    import adaptive_views as views
+
+    scorer = args.stage2_scorer
+    first, second = result["first"], result["second"]
+    metadata = copy.deepcopy(result["metadata"])
+    elapsed = dict(result["elapsed"])
+    ranker = None if args.stop_after_stage2 else args.ranker_model_name_or_path
+    mean_first = args.retrieval_order == MEAN_FIRST
+    stages = list(common_stages)
+    if context.is_main:
+        if ranker is not None:
+            metadata["ranker"] = views.checkpoint_identity(ranker)
+
+    if args.stop_after_stage2:
+        pass
+    elif mean_first:
+        import torch
+
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        should_rerank: list[bool | None] = [None]
+        if context.is_main:
+            should_rerank[0] = bool(any(first.values()))
+        if context.is_distributed:
+            import torch.distributed as dist
+
+            dist.broadcast_object_list(should_rerank, src=0)
+        if should_rerank[0] is True:
+            if args.ranker_llava_image_mode == "base":
+                from qwen_vl_prompts import is_native_qwen_checkpoint
+
+                if is_native_qwen_checkpoint(args.ranker_model_name_or_path):
+                    args.ranker_llava_image_mode = "anyres"
+                elif metadata["model"]["family"].startswith("qwen"):
+                    # Qwen retrieval has the same artifact identity in both LLaVA modes.
+                    metadata["ranker_llava_image_mode"] = "base"
+            start = perf_counter()
+            stage2_progress = QueryProgressObserver(
+                "Stage 2 rerank", context.rank, context.world_size,
+            )
+            local_second_stage = _collective_local_result(
+                context,
+                lambda: api.run_stage3(
+                    args, result["local_first"], context, progress_observer=stage2_progress,
+                ),
+            )
+            elapsed["stage2"] = _max_stage_seconds(perf_counter() - start, context)
+            ranked = api._gather_run(local_second_stage, context)
+        else:
+            ranked = {}
+            elapsed["stage2"] = 0.0
+        if context.is_main:
+            reranked = {qid: ranked.get(qid, {}) for qid in first}
+            if set(ranked) - set(first) or any(
+                set(docs) - set(first[qid]) for qid, docs in reranked.items()
+            ):
+                raise ValueError("Mean-first Stage 2 returned a query or candidate outside Stage 1")
+            stages.append(("stage2", args.rerank_template, reranked))
+    else:
+        import torch
+
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        should_rerank: list[bool | None] = [None]
+        if context.is_main:
+            should_rerank[0] = bool(any(second.values()))
+        if context.is_distributed:
+            import torch.distributed as dist
+
+            dist.broadcast_object_list(should_rerank, src=0)
+        if should_rerank[0] is True:
+            if args.ranker_llava_image_mode == "base":
+                from qwen_vl_prompts import is_native_qwen_checkpoint
+
+                if is_native_qwen_checkpoint(args.ranker_model_name_or_path):
+                    args.ranker_llava_image_mode = "anyres"
+                elif metadata["model"]["family"].startswith("qwen"):
+                    # Qwen retrieval has the same artifact identity in both LLaVA modes.
+                    metadata["ranker_llava_image_mode"] = "base"
+            start = perf_counter()
+            local_third = _collective_local_result(
+                context,
+                lambda: api.run_stage3(args, result["local_second"], context),
+            )
+            elapsed["stage3"] = _max_stage_seconds(perf_counter() - start, context)
+            ranked = api._gather_run(local_third, context)
+        else:
+            ranked = {}
+            elapsed["stage3"] = 0.0
+        if context.is_main:
+            third = {qid: ranked.get(qid, {}) for qid in second}
+            if set(ranked) - set(second) or any(
+                set(docs) - set(second[qid]) for qid, docs in third.items()
+            ):
+                raise ValueError("Stage 3 returned a query or candidate outside the Stage 2 run")
+            stages.append(("stage3", args.rerank_template, third))
+
+    if not context.is_main:
+        return None
+    if evaluation is None:
+        raise RuntimeError("Ranker evaluation metadata is unavailable on the main process")
+    reports = []
+    for name, variant, run in stages:
+        atomic_json(output_dir / f"{name}_run.json", run)
+        api.write_trec_run(run, output_dir / f"{name}_run.trec", name)
+        reports.extend(api.evaluate_recall(run, evaluation, stage=name, variant=variant))
+    atomic_json(output_dir / "pipeline_metadata.json", metadata)
+    atomic_json(output_dir / "recall_metrics.json", reports)
+    api.write_recall_metrics_csv(
+        output_dir / "recall_metrics.csv", reports, evaluation.k_values,
+    )
+    atomic_json(output_dir / "timing_metrics.json", {"seconds": elapsed})
+    prefix = ""
+    if multiple:
+        if multi_rankers:
+            if ranker is None:
+                raise RuntimeError("Multi-ranker output requires a ranker model path")
+            prefix = f"[{scorer}/{Path(str(ranker)).name}] "
+        else:
+            prefix = f"[{scorer}] "
+    for row in reports:
+        if row["category"] == "all":
+            summary = ", ".join(f"R@{k}={value:.2%}" for k, value in row["recall"].items())
+            print(
+                f"{prefix}{row['stage']} ({row['variant']}): "
+                f"{summary}; {float(elapsed[row['stage']]):.2f}s"
+            )
+    print(f"{prefix}Results: {output_dir}")
+    return {
+        "stage2_scorer": scorer,
+        "ranker_model_name_or_path": ranker,
+        "artifacts": result.get("artifacts", {}),
+        "output": str(output_dir),
+        "elapsed": elapsed,
+        "reports": reports,
+        "k_values": list(evaluation.k_values),
+    }
+
+
+def _run_scorer(
+    args,
+    context,
+    *,
+    output_parent=None,
+    multi_scorers=False,
+    multi_rankers=False,
+):
+    """Retrieve once for one scorer, then run each ranker over the same candidates."""
+    import three_stage_retrieval_pipeline_adaptive_views as api
+
+    scorer = args.stage2_scorer
+    result = retrieve(args, context)
+    if "first" not in result:
+        summaries = [] if not context.is_main else [{
+            "stage2_scorer": scorer,
+            "ranker_model_name_or_path": None,
+            "artifacts": result["artifacts"],
+            "output": None,
+            "elapsed": {},
+            "reports": [],
+            "k_values": [],
+        }]
+        if multi_scorers or multi_rankers:
+            synchronize_multi_scorers(context)
+        return summaries
+
+    first, second = result["first"], result["second"]
+    mean_first = args.retrieval_order == MEAN_FIRST
+    common_stages = []
+    if context.is_main:
+        if mean_first:
+            common_stages.append(("stage1", scorer, first))
+        else:
+            common_stages.extend((
+                ("stage1", args.stage1_method, first),
+                ("stage2", scorer, second),
+            ))
+    evaluation = (
+        api._build_recall_evaluation(args, first) if context.is_main else None
+    )
+
+    ranker_invocations = (
+        [args] if args.stop_after_stage2 else ranker_model_namespaces(args)
+    )
+    multiple = multi_scorers or multi_rankers
+    summaries = []
+    for ranker_args in ranker_invocations:
+        output_dir = _result_output_dir(
+            ranker_args,
+            result,
+            output_parent,
+            multi_scorers=multi_scorers,
+            multi_rankers=multi_rankers,
+        )
+        summary = _run_ranker(
+            ranker_args,
+            context,
+            result,
+            common_stages,
+            evaluation,
+            output_dir=output_dir,
+            multiple=multiple,
+            multi_rankers=multi_rankers,
+        )
+        if summary is not None:
+            summaries.append(summary)
+        if multiple:
+            synchronize_multi_scorers(context)
+    return summaries
 
 
 def main(argv=None):
@@ -1177,86 +2202,120 @@ def main(argv=None):
     if argv and argv[0] == "batch":
         return run_batch(argv[1:])
     args = arguments(argv)
+    if getattr(args, "recover_stage2", False):
+        recover_stage2(args)
+        return
     if args.action == "index":
         index_stage1(args.sparse_root, threads=args.threads)
         return
-    from adaptive_views import atomic_json, digest
     import three_stage_retrieval_pipeline_adaptive_views as api
 
     context = api._initialise_distributed(args.local_rank)
     try:
         if context.is_distributed:
             args.ranker_device_map = "none"
-        result = retrieve(args, context)
-        if result is None:
-            return
-        first, second = result["first"], result["second"]
-        metadata, elapsed = result["metadata"], result["elapsed"]
-        stages = []
-        if context.is_main:
-            stages.extend((
-                ("stage1", args.stage1_method, first),
-                ("stage2", args.stage2_scorer, second),
+        scorers = stage2_scorer_names(args)
+        will_rerank = args.action in {"all", "search"} and not args.stop_after_stage2
+        rankers = ranker_model_names(args) if will_rerank else ()
+        multi_scorers = len(scorers) > 1
+        multi_rankers = will_rerank and len(rankers) > 1
+        multiple = multi_scorers or multi_rankers
+        parent_output = (
+            multi_scorer_output_path(args, include_rankers=multi_rankers)
+            if multiple else None
+        )
+        summaries = []
+        for scorer_args in stage2_scorer_namespaces(args):
+            summaries.extend(_run_scorer(
+                scorer_args,
+                context,
+                output_parent=parent_output,
+                multi_scorers=multi_scorers,
+                multi_rankers=multi_rankers,
             ))
-
-        if not args.stop_after_stage2:
-            import torch
-
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-            should_rerank: list[bool | None] = [None]
-            if context.is_main:
-                should_rerank[0] = bool(any(second.values()))
-            if context.is_distributed:
-                import torch.distributed as dist
-
-                dist.broadcast_object_list(should_rerank, src=0)
-            if should_rerank[0] is True:
-                if args.ranker_llava_image_mode == "base":
-                    from qwen_vl_prompts import is_native_qwen_checkpoint
-
-                    if is_native_qwen_checkpoint(args.ranker_model_name_or_path):
-                        args.ranker_llava_image_mode = "anyres"
-                    elif metadata["model"]["family"].startswith("qwen"):
-                        # Qwen retrieval has the same artifact identity in both LLaVA modes.
-                        metadata["ranker_llava_image_mode"] = "base"
-                start = perf_counter()
-                local_third = _collective_local_result(
-                    context,
-                    lambda: api.run_stage3(args, result["local_second"], context),
-                )
-                elapsed["stage3"] = _max_stage_seconds(perf_counter() - start, context)
-                ranked = api._gather_run(local_third, context)
-            else:
-                ranked = {}
-                elapsed["stage3"] = 0.0
-            if context.is_main:
-                third = {qid: ranked.get(qid, {}) for qid in second}
-                if set(ranked) - set(second) or any(
-                    set(docs) - set(second[qid]) for qid, docs in third.items()
-                ):
-                    raise ValueError("Stage 3 returned a query or candidate outside the Stage 2 run")
-                stages.append(("stage3", args.rerank_template, third))
-
-        if not context.is_main:
+        if not multiple or not context.is_main:
             return
-        output = args.output_root / args.dataset_name / args.dataset_split / digest(metadata)[:16]
+
+        assert parent_output is not None
+        parent_output.mkdir(parents=True, exist_ok=True)
         reports = []
-        evaluation = api._build_recall_evaluation(args, first)
-        for name, variant, run in stages:
-            atomic_json(output / f"{name}_run.json", run)
-            api.write_trec_run(run, output / f"{name}_run.trec", name)
-            reports.extend(api.evaluate_recall(run, evaluation, stage=name, variant=variant))
-        atomic_json(output / "pipeline_metadata.json", metadata)
-        atomic_json(output / "recall_metrics.json", reports)
-        api.write_recall_metrics_csv(output / "recall_metrics.csv", reports, evaluation.k_values)
-        atomic_json(output / "timing_metrics.json", {"seconds": elapsed})
-        for row in reports:
-            if row["category"] == "all":
-                summary = ", ".join(f"R@{k}={value:.2%}" for k, value in row["recall"].items())
-                print(f"{row['stage']} ({row['variant']}): {summary}; {elapsed[row['stage']]:.2f}s")
-        print(f"Results: {output}")
+        k_values = None
+        for summary in summaries:
+            for row in summary["reports"]:
+                result_row = {"stage2_scorer": summary["stage2_scorer"]}
+                if multi_rankers:
+                    result_row["ranker_model_name_or_path"] = (
+                        summary["ranker_model_name_or_path"]
+                    )
+                result_row.update(row)
+                reports.append(result_row)
+            if summary["k_values"]:
+                k_values = summary["k_values"]
+        if reports:
+            if k_values is None:
+                raise ValueError("Nested-run recall rows require k-values")
+            _write_multiscorer_recall(
+                parent_output, reports, k_values, include_ranker=multi_rankers,
+            )
+
+        if multi_rankers:
+            elapsed_by_scorer = {}
+            for summary in summaries:
+                elapsed_by_scorer.setdefault(summary["stage2_scorer"], {})[
+                    summary["ranker_model_name_or_path"]
+                ] = summary["elapsed"]
+        else:
+            elapsed_by_scorer = {
+                summary["stage2_scorer"]: summary["elapsed"]
+                for summary in summaries
+            }
+        if any(elapsed_by_scorer.values()):
+            from adaptive_views import atomic_json
+
+            timing_metadata = {
+                "seconds": elapsed_by_scorer,
+                "stage2_scorers": list(scorers),
+            }
+            if multi_rankers:
+                timing_metadata["ranker_model_name_or_paths"] = list(rankers)
+            atomic_json(
+                parent_output / "timing_metrics.json",
+                timing_metadata,
+            )
+
+        methods = []
+        for summary in summaries:
+            output = summary["output"]
+            method = {
+                "stage2_scorer": summary["stage2_scorer"],
+                "run_directory": (
+                    None if output is None else
+                    str(Path(output).relative_to(parent_output))
+                ),
+                "artifacts": summary["artifacts"],
+            }
+            if multi_rankers:
+                method["ranker_model_name_or_path"] = (
+                    summary["ranker_model_name_or_path"]
+                )
+            methods.append(method)
+        files = ["pipeline_metadata.json"]
+        if reports:
+            files.extend(["recall_metrics.json", "recall_metrics.csv"])
+        if any(elapsed_by_scorer.values()):
+            files.append("timing_metrics.json")
+        from adaptive_views import atomic_json
+
+        atomic_json(
+            parent_output / "pipeline_metadata.json",
+            {
+                **multi_scorer_configuration(args, include_rankers=multi_rankers),
+                "status": "completed",
+                "methods": methods,
+                "files": files,
+            },
+        )
+        print(f"Nested multiview results: {parent_output}")
     finally:
         api._shutdown_distributed(context, synchronize=False)
 
