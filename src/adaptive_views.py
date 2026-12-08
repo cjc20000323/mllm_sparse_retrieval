@@ -4,6 +4,7 @@ from __future__ import annotations
 import freeret_full_prompt as full_prompt
 
 import argparse
+import copy
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 import hashlib
@@ -41,6 +42,13 @@ PREFIX_PROBABILITY_MASS_VERSION = 30
 PREFIX_PMI_PROBABILITY_MASS_VERSION = 31
 PREFIX_VERSIONS = (PREFIX_VERSION, PREFIX_PMI_VERSION, PREFIX_OVERLAP_VERSION,
                    PREFIX_PMI_OVERLAP_VERSION, PREFIX_PROBABILITY_MASS_VERSION, PREFIX_PMI_PROBABILITY_MASS_VERSION)
+SAMPLING_POLICIES = (
+    "legacy",
+    "corpus_multiround",
+    "corpus_single_fixed",
+    "corpus_single_auto",
+)
+CORPUS_SAMPLING_POLICIES = SAMPLING_POLICIES[1:]
 VARIANT_VERSIONS = (VARIANT_VERSION, VARIANT_PMI_VERSION, VARIANT_OVERLAP_VERSION,
                     VARIANT_PMI_OVERLAP_VERSION, VARIANT_PROBABILITY_MASS_VERSION,
                     VARIANT_PMI_PROBABILITY_MASS_VERSION)
@@ -199,6 +207,10 @@ class AdaptiveViewArguments:
     })
     view_selection_pmi: Optional[bool] = field(default=None, metadata={
         "help": "PMI prior correction; new selections default false, omitted values inherit a reused file",
+    })
+    view_selection_sampling_policy: Optional[str] = field(default=None, metadata={
+        "choices": SAMPLING_POLICIES,
+        "help": "legacy preserves current sampling; corpus_* samples corpus-only content in multiround or one fixed/auto-filled round",
     })
     view_pmi_prior_prompt_mode: Optional[str] = field(default=None, metadata={
         "help": "false preserves the original PMI prior; instruction_only removes its candidate list; omitted values inherit a reused file",
@@ -362,6 +374,57 @@ def resolve_modality(value=None):
     return mode
 
 
+def requested_sampling_policy(value=None, *, use_environment=False):
+    """Return an explicitly requested policy without leaking ambient settings."""
+    requested = value
+    if requested is None and use_environment:
+        requested = os.environ.get("VIEW_SELECTION_SAMPLING_POLICY")
+    if requested is not None and requested not in SAMPLING_POLICIES:
+        raise ValueError(
+            f"view_selection_sampling_policy must be one of {SAMPLING_POLICIES}, "
+            f"got {requested!r}"
+        )
+    return requested
+
+
+def resolve_sampling_policy(requested=None, *, selection=None, use_environment=False):
+    """Resolve a policy and validate it against an existing locked selection."""
+    requested = requested_sampling_policy(
+        requested, use_environment=use_environment,
+    )
+    stored = None
+    if selection is not None:
+        stored = selection.get("sampling", {}).get("sampling_policy", "legacy")
+        if stored not in SAMPLING_POLICIES:
+            raise ValueError(f"Invalid stored view selection sampling policy: {stored!r}")
+        if requested is not None and requested != stored:
+            raise ValueError(
+                f"View selection sampling policy mismatch: stored={stored}, requested={requested}"
+            )
+    return requested or stored or "legacy"
+
+
+def _require_source_corpus_fingerprint(policy, fingerprint, label):
+    if policy == "legacy":
+        return
+    if not isinstance(fingerprint, str) or re.fullmatch(r"[0-9a-f]{64}", fingerprint) is None:
+        raise ValueError(
+            f"{label} with sampling policy {policy!r} lacks a valid "
+            "source_corpus_fingerprint and cannot be reused safely; reselect its views"
+        )
+
+
+def _sampling_policy_notice(options, message):
+    notices = getattr(options, "_view_sampling_policy_notices", None)
+    if notices is None:
+        notices = set()
+        options._view_sampling_policy_notices = notices
+    if message not in notices:
+        notices.add(message)
+        if os.environ.get("RANK", "0") in {"", "0"}:
+            print(f"[adaptive views] {message}", flush=True)
+
+
 def enabled_modalities(value=None):
     mode = resolve_modality(value)
     return ("text", "image") if mode == "both" else (mode,)
@@ -375,19 +438,79 @@ def modality_weights(value=None):
 def selection_sampling(options, mode=None, *, model_config=None, example_configuration=None):
     mode = resolve_modality(getattr(options, "view_selection_modality", None) if mode is None else mode)
     active = enabled_modalities(mode)
-    if options.view_selection_rounds < 1:
+    policy = resolve_sampling_policy(getattr(options, "view_selection_sampling_policy", None))
+    effective = copy.copy(options)
+    rounds = options.view_selection_rounds
+    if policy == "corpus_single_fixed":
+        if rounds != 1:
+            _sampling_policy_notice(
+                options,
+                f"policy={policy} overrides VIEW_SELECTION_ROUNDS={rounds} to 1",
+            )
+        if getattr(effective, "view_example_mode", "auto") != "fixed":
+            _sampling_policy_notice(
+                options,
+                f"policy={policy} overrides VIEW_EXAMPLE_MODE="
+                f"{getattr(effective, 'view_example_mode', 'auto')} to fixed",
+            )
+        rounds = 1
+        options.view_selection_rounds = 1
+        effective.view_example_mode = "fixed"
+        options.view_example_mode = "fixed"
+    elif policy == "corpus_single_auto":
+        if rounds != 1:
+            _sampling_policy_notice(
+                options,
+                f"policy={policy} overrides VIEW_SELECTION_ROUNDS={rounds} to 1",
+            )
+        if getattr(effective, "view_example_mode", "auto") != "auto":
+            _sampling_policy_notice(
+                options,
+                f"policy={policy} overrides VIEW_EXAMPLE_MODE="
+                f"{getattr(effective, 'view_example_mode', 'auto')} to auto",
+            )
+        rounds = 1
+        options.view_selection_rounds = 1
+        effective.view_example_mode = "auto"
+        options.view_example_mode = "auto"
+    if rounds < 1:
         raise ValueError("View selection rounds must be positive")
-    if examples.validate_options(options) == "auto":
-        policy = examples.configuration(options, model_config) if example_configuration is None else example_configuration
-        examples.validate_configuration(policy)
-        return dict(rounds=options.view_selection_rounds, seed=options.view_selection_seed,
-                    texts_per_round=None, images_per_round=None, **{examples.FIELD: policy})
-    result = dict(rounds=options.view_selection_rounds, seed=options.view_selection_seed,
+    if examples.validate_options(effective) == "auto":
+        example_policy = (
+            examples.configuration(effective, model_config)
+            if example_configuration is None else example_configuration
+        )
+        examples.validate_configuration(example_policy)
+        result = dict(rounds=rounds, seed=options.view_selection_seed,
+                      texts_per_round=None, images_per_round=None,
+                      **{examples.FIELD: example_policy})
+        if policy != "legacy":
+            source_fingerprint = getattr(options, "view_selection_source_fingerprint", None)
+            _require_source_corpus_fingerprint(
+                policy, source_fingerprint, "New view selection",
+            )
+            result.update(
+                sampling_policy=policy,
+                source_scope="corpus",
+                source_corpus_fingerprint=source_fingerprint,
+            )
+        return result
+    result = dict(rounds=rounds, seed=options.view_selection_seed,
                   texts_per_round=options.view_texts_per_round if "text" in active else None,
                   images_per_round=options.view_images_per_round if "image" in active else None)
     if result["rounds"] < 1 or any(result[name] is not None and result[name] < 1
                                    for name in ("texts_per_round", "images_per_round")):
         raise ValueError("View selection rounds and enabled modality sample counts must be positive")
+    if policy != "legacy":
+        source_fingerprint = getattr(options, "view_selection_source_fingerprint", None)
+        _require_source_corpus_fingerprint(
+            policy, source_fingerprint, "New view selection",
+        )
+        result.update(
+            sampling_policy=policy,
+            source_scope="corpus",
+            source_corpus_fingerprint=source_fingerprint,
+        )
     return result
 
 
@@ -504,11 +627,13 @@ def pmi_configuration(shuffle=None, *, pool_mode=None, token_variants=False, pri
     return result
 
 
-def selection_cache_key(identity, dataset, source_split, mode, sampling, data_root, *, pmi=False, strategy=None, shuffle=None, pool_mode=None, token_variants=False, prior_prompt_mode=None, prefix_tokens=False):
+def selection_cache_key(identity, dataset, source_split, mode, sampling, data_root, *, pmi=False, strategy=None, shuffle=None, pool_mode=None, token_variants=False, prior_prompt_mode=None, prefix_tokens=False, source_fingerprint=None):
     """Scorer-aware encoding cache key, shared with read-only retrieval lookup."""
     key = dict(model=identity, dataset=dataset, split=source_split,
                pool=view_pool(pool_mode), selection_modality=mode, sampling=sampling,
                 data_root=str(Path(data_root).resolve()))
+    if source_fingerprint is not None:
+        key["source_corpus_fingerprint"] = source_fingerprint
     if resolve_token_variants(token_variants):
         key["choice_scoring"] = option_scoring.configuration()
     if resolve_prefix_tokens(prefix_tokens, token_variants=token_variants):
@@ -829,6 +954,7 @@ def selection_compatibility_details(selection, expected_pool):
 
 def load_selection(path, *, identity=None, dataset=None, selection_modality=None, view_selection_pmi=None,
                    view_pmi_prior_prompt_mode=None,
+                   view_selection_sampling_policy=None,
                    view_selection_token_variants=False,
                    view_selection_prefix_tokens=False,
                    view_selection_hierarchical=None, view_example_mode=None, view_example_max_tokens=None,
@@ -839,6 +965,15 @@ def load_selection(path, *, identity=None, dataset=None, selection_modality=None
     stored = value.get("fingerprint")
     if stored != digest({key: item for key, item in value.items() if key != "fingerprint"}):
         raise ValueError(f"Corrupt adaptive view selection fingerprint: {path}")
+    sampling_policy = resolve_sampling_policy(
+        view_selection_sampling_policy, selection=value,
+    )
+    if sampling_policy != "legacy":
+        _require_source_corpus_fingerprint(
+            sampling_policy,
+            value.get("sampling", {}).get("source_corpus_fingerprint"),
+            f"View selection {path}",
+        )
     if value.get("version") in SUPPORTED_VERSIONS:
         resolve_token_variants(view_selection_token_variants, selection=value)
         resolve_prefix_tokens(view_selection_prefix_tokens, token_variants=view_selection_token_variants, selection=value)

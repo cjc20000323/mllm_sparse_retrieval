@@ -3545,6 +3545,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--view-position-mode", "--view_position_mode", dest="view_position_mode",
                         choices=("default", "restart_per_view"), default="default",
                         help="LLaVA packed-view position encoding; default keeps cumulative positions")
+    from adaptive_views import SAMPLING_POLICIES
+    parser.add_argument("--view-selection-sampling-policy",
+                        choices=SAMPLING_POLICIES, default=None,
+                        help="Sampling policy inherited from adaptive artifacts; "
+                             "this non-adaptive pipeline never samples source data.")
     parser.add_argument(
         "--stage2-run",
         help="Optional precomputed Stage-2 ranking for --stage2-method; skips online Stage-2 retrieval.",
@@ -3717,6 +3722,11 @@ def _validate_args(args: argparse.Namespace) -> None:
 def main() -> None:
     parser = _parser()
     args = parser.parse_args()
+    from adaptive_views import resolve_sampling_policy
+    args.view_selection_sampling_policy = resolve_sampling_policy(
+        args.view_selection_sampling_policy,
+        use_environment=True,
+    )
     if args.output_dir is None:
         args.output_dir = str(
             stage2_output_path(Path("./three_stage_results")
@@ -4014,6 +4024,8 @@ def main() -> None:
                     "timing_metrics.csv",
                 ],
             }
+            if args.view_selection_sampling_policy != "legacy":
+                metadata["view_selection_sampling_policy"] = args.view_selection_sampling_policy
             if select_alpha:
                 metadata["stage2"]["alpha_selection"] = alpha_reporter.selection
                 metadata["files"].extend(["stage2_alpha_sweep.csv", "alpha_selection.json"])

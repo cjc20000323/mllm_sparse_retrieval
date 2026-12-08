@@ -9,6 +9,7 @@ import adaptive_view_probability_mass as probability_mass
 
 import copy
 from contextlib import contextmanager
+import hashlib
 import importlib
 import inspect
 import json
@@ -699,6 +700,94 @@ def source_pools(args, api, selection_modality="both"):
     return list(unique_texts.values()), list(unique_images.values())
 
 
+def _selection_image_identity(source, record_id):
+    if isinstance(source, dict):
+        source = source.get("bytes") or source.get("path")
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        return {"sha256": hashlib.sha256(source).hexdigest()}
+    if isinstance(source, (str, Path)) and source:
+        return {"path": str(Path(source).resolve())}
+    return {"id": str(record_id)}
+
+
+def selection_source_pools(args, api, selection_modality="both", *, sampling_policy="legacy"):
+    """Return source pools, effective modality and a stable corpus fingerprint."""
+    from qwen_vl_pipeline import dataset_records
+
+    policy = views.resolve_sampling_policy(sampling_policy)
+    if policy == "legacy":
+        mode = views.resolve_modality(selection_modality)
+        texts, images = source_pools(args, api, mode)
+        return texts, images, mode, None
+    if args.task_type == "cir":
+        raise ValueError(
+            "Corpus-only view-selection sampling does not support CIR/Fashion-IQ; "
+            "choose legacy sampling or run view selection with a supported task"
+        )
+
+    dataset = api.build_dataset(args)
+    text_records, image_records = [], []
+    if args.task_type == "ir":
+        # IR intentionally uses both pools from the complete split. This is the
+        # approved exception to query-side exclusion: the image and caption
+        # collections are treated as corpus even when one is queried.
+        text_records = [
+            dict(id=f"text:{key}", text=api._plain_text(value))
+            for key, value in dataset.text_dict.items()
+        ]
+        image_records = dataset_records(dataset, args.task_type, "image")
+    elif args.task_type == "tbpr":
+        image_records = dataset_records(dataset, args.task_type, "image")
+    else:
+        corpus_records = dataset_records(dataset, args.task_type, "corpus")
+        for record in corpus_records:
+            item = dict(record)
+            if prompt_constraints.active(args):
+                item["_freeret_role"] = "target"
+            if item.get("text"):
+                text_records.append(item)
+            if item.get("image") is not None:
+                image_records.append(item)
+
+    unique_texts = {}
+    for record in sorted(text_records, key=lambda row: str(row["id"])):
+        text = api._plain_text(record.get("text", ""))
+        if text.strip():
+            unique_texts.setdefault(text, dict(record, text=text))
+    unique_images = {}
+    for record in sorted(image_records, key=lambda row: str(row["id"])):
+        image = record["image"]
+        key = (
+            ("path", str(Path(image).resolve()))
+            if isinstance(image, (str, Path))
+            else ("id", str(record["id"]))
+        )
+        unique_images.setdefault(key, dict(record))
+
+    texts = list(unique_texts.values())
+    images = list(unique_images.values())
+    modalities = tuple(
+        name for name, pool in (("text", texts), ("image", images)) if pool
+    )
+    if not modalities:
+        raise ValueError(
+            f"Corpus-only view selection found no usable text or image content for {args.dataset_name}"
+        )
+    mode = modalities[0] if len(modalities) == 1 else "both"
+    fingerprint = views.digest({
+        "task_type": args.task_type,
+        "query_type": args.query_type,
+        "dataset": args.dataset_name,
+        "split": args.dataset_split,
+        "texts": [(row["id"], row["text"]) for row in texts],
+        "images": [
+            (row["id"], _selection_image_identity(row["image"], row["id"]))
+            for row in images
+        ],
+    })
+    return texts, images, mode, fingerprint
+
+
 def root_action(rank, action):
     packet = [None]
     if rank == 0:
@@ -826,6 +915,10 @@ def run_encode(model_args, data, training, options, *, selection_strategy=None):
         raise ValueError("Encoding batch/sparse lengths must be positive")
     views.validate_prefix_model(model_args.model_name_or_path, prefix_tokens=getattr(options, "view_selection_prefix_tokens", False),
                                 token_variants=getattr(options, "view_selection_token_variants", False))
+    requested_sampling_policy = views.requested_sampling_policy(
+        getattr(options, "view_selection_sampling_policy", None),
+        use_environment=True,
+    )
     requested_mode = options.view_selection_modality
     views.resolve_modality(requested_mode)
     views.examples.validate_options(options)
@@ -850,6 +943,7 @@ def run_encode(model_args, data, training, options, *, selection_strategy=None):
                 raise ValueError(f"Expected a view selection file: {explicit_path}")
             selection = views.load_selection(explicit_path, dataset=data.dataset_name,
                                              selection_modality=requested_mode, view_selection_pmi=requested_pmi, view_pmi_prior_prompt_mode=requested_prior_mode,
+                                             view_selection_sampling_policy=requested_sampling_policy,
                                              view_selection_hierarchical=candidate_mode is not None,
                                              view_example_mode=options.view_example_mode,
                                               view_example_max_tokens=options.view_example_max_tokens,
@@ -872,6 +966,9 @@ def run_encode(model_args, data, training, options, *, selection_strategy=None):
         # Existing explicit JSONs are immutable probability sources in this mode.
         explicit_path = None
     mode = preselected["selection_modality"] if preselected is not None else views.resolve_modality(requested_mode)
+    options.view_selection_sampling_policy = views.resolve_sampling_policy(
+        requested_sampling_policy, selection=preselected
+    )
     pmi = views.resolve_pmi(requested_pmi, selection=preselected)
     options.view_pmi_prior_prompt_mode = views.resolve_pmi_prior_prompt_mode(requested_prior_mode, selection=preselected, pmi=pmi)
     api = pipeline_module()
@@ -890,18 +987,46 @@ def run_encode(model_args, data, training, options, *, selection_strategy=None):
                                         dtype=args.retrieval_dtype, lora=args.retrieval_lora_model_path)
         validate_encoding_method(model_args.eol_type, model_args.calculate_type, data.sparse_manual,
                                  training.task_type, family=identity["family"])
-        sampling = views.selection_sampling(options, mode, model_config=runtime.encoder.config) if preselected is None else preselected["sampling"]
-        if preselected is not None:
-            views.require_equal(dict(examples=preselected.get(views.examples.FIELD)),
-                                dict(examples=views.examples.configuration(options, runtime.encoder.config)), "View-example configuration")
         source_split = options.view_selection_split or data.dataset_split
         if mass_mode and preselected is not None:
             source_split = preselected["selection_split"]
+        preloaded_source = None
+        source_fingerprint = None
+        if preselected is None and options.view_selection_sampling_policy != "legacy":
+            selection_args = copy.deepcopy(args)
+            selection_args.dataset_split = source_split
+            texts, images, mode, source_fingerprint = selection_source_pools(
+                selection_args,
+                api,
+                requested_mode,
+                sampling_policy=options.view_selection_sampling_policy,
+            )
+            options.view_selection_modality = mode
+            options.view_selection_source_fingerprint = source_fingerprint
+            preloaded_source = (texts, images)
+        if preselected is not None and options.view_selection_sampling_policy != "legacy":
+            options.view_selection_source_fingerprint = preselected["sampling"].get(
+                "source_corpus_fingerprint"
+            )
+            sampling = views.selection_sampling(
+                options, mode, model_config=runtime.encoder.config,
+            )
+            views.require_equal(preselected["sampling"], sampling, "View selection sampling")
+        else:
+            sampling = (
+                views.selection_sampling(options, mode, model_config=runtime.encoder.config)
+                if preselected is None else preselected["sampling"]
+            )
+        if preselected is not None and options.view_selection_sampling_policy == "legacy":
+            views.require_equal(dict(examples=preselected.get(views.examples.FIELD)),
+                                dict(examples=views.examples.configuration(options, runtime.encoder.config)), "View-example configuration")
         shuffle = option_shuffle.for_options(options,identity,data.dataset_name,pool)
         selection_key = views.selection_cache_key(
             identity, data.dataset_name, source_split, mode, sampling, args.data_root, pmi=pmi, prior_prompt_mode=options.view_pmi_prior_prompt_mode,
             strategy=selection_strategy.configuration if selection_strategy is not None else None, shuffle=shuffle,
-            pool_mode=candidate_mode, token_variants=getattr(options, "view_selection_token_variants", False), prefix_tokens=getattr(options, "view_selection_prefix_tokens", False))
+            pool_mode=candidate_mode, token_variants=getattr(options, "view_selection_token_variants", False),
+            prefix_tokens=getattr(options, "view_selection_prefix_tokens", False),
+            source_fingerprint=source_fingerprint)
         selection_path = explicit_path if explicit_path is not None else (
             views.selection_cache_path(data.sparse_output_dir, model_args.model_name_or_path,
                                        data.dataset_name, selection_key))
@@ -910,7 +1035,12 @@ def run_encode(model_args, data, training, options, *, selection_strategy=None):
                 views.require_equal(preselected["model"], identity, "View selection model/processor")
                 if probability_source_path is not None:
                     if selection_path.exists():
-                        cached = views.load_selection(selection_path, identity=identity, dataset=data.dataset_name, view_selection_token_variants=getattr(options, "view_selection_token_variants", False), view_selection_prefix_tokens=getattr(options, "view_selection_prefix_tokens", False))
+                        cached = views.load_selection(
+                            selection_path, identity=identity, dataset=data.dataset_name,
+                            view_selection_sampling_policy=options.view_selection_sampling_policy,
+                            view_selection_token_variants=getattr(options, "view_selection_token_variants", False),
+                            view_selection_prefix_tokens=getattr(options, "view_selection_prefix_tokens", False),
+                        )
                         views.require_equal(dict(fingerprint=cached["fingerprint"]),
                                             dict(fingerprint=preselected["fingerprint"]), "Derived selection cache")
                     else:
@@ -930,6 +1060,7 @@ def run_encode(model_args, data, training, options, *, selection_strategy=None):
             if selection_path.is_file():
                 selection = views.load_selection(selection_path, identity=identity, dataset=data.dataset_name,
                                                  selection_modality=mode, view_selection_pmi=pmi, view_pmi_prior_prompt_mode=options.view_pmi_prior_prompt_mode,
+                                                 view_selection_sampling_policy=options.view_selection_sampling_policy,
                                                  view_selection_hierarchical=candidate_mode is not None,
                                                  view_example_mode=options.view_example_mode,
                                                  view_example_max_tokens=options.view_example_max_tokens, view_selection_token_variants=getattr(options, "view_selection_token_variants", False), view_selection_prefix_tokens=getattr(options, "view_selection_prefix_tokens", False))
@@ -949,7 +1080,10 @@ def run_encode(model_args, data, training, options, *, selection_strategy=None):
                 if mapping_path.exists() and json.loads(mapping_path.read_text(encoding="utf-8")) != shuffle:
                     raise ValueError(f"Refusing to overwrite a different option mapping: {mapping_path}")
                 views.atomic_json(mapping_path,shuffle)
-            texts, images = source_pools(selection_args, api, mode)
+            if preloaded_source is None:
+                texts, images = source_pools(selection_args, api, mode)
+            else:
+                texts, images = preloaded_source
             if selection_strategy is None:
                 selection = views.choose_views(runtime.encoder, runtime.processor, identity, data.dataset_name,
                                                source_split, texts, images, options)
@@ -1053,7 +1187,14 @@ def encode_queries(args, runtime, api, *, eol_type, calculate_type, sparse_manua
     configure_processor(runtime.encoder.config, runtime.processor, args.retrieval_reps_loc)
     identity = views.model_identity(args.retrieval_model_name_or_path, runtime.encoder.config, runtime.processor,
                                     dtype=args.retrieval_dtype, lora=args.retrieval_lora_model_path)
-    selection = views.load_selection(args.view_selection_file, identity=identity, dataset=args.dataset_name, view_selection_token_variants=getattr(args, "view_selection_token_variants", False), view_selection_prefix_tokens=getattr(args, "view_selection_prefix_tokens", False))
+    selection = views.load_selection(
+        args.view_selection_file,
+        identity=identity,
+        dataset=args.dataset_name,
+        view_selection_sampling_policy=getattr(args, "view_selection_sampling_policy", None),
+        view_selection_token_variants=getattr(args, "view_selection_token_variants", False),
+        view_selection_prefix_tokens=getattr(args, "view_selection_prefix_tokens", False),
+    )
     settings = _query_encoding_settings(args, api, selection, eol_type=eol_type,
                                        calculate_type=calculate_type, sparse_manual=sparse_manual)
     key = ("adaptive", views.digest(settings), tuple(requested_query_ids) if requested_query_ids is not None else None)
@@ -1089,7 +1230,13 @@ def validate_encoded(args, encoded, paths, api, *, eol_type, calculate_type, spa
     expected = encoded.qwen_metadata
     if expected is None:
         raise ValueError("Missing adaptive query configuration")
-    selection = views.load_selection(args.view_selection_file, dataset=args.dataset_name, view_selection_token_variants=getattr(args, "view_selection_token_variants", False), view_selection_prefix_tokens=getattr(args, "view_selection_prefix_tokens", False))
+    selection = views.load_selection(
+        args.view_selection_file,
+        dataset=args.dataset_name,
+        view_selection_sampling_policy=getattr(args, "view_selection_sampling_policy", None),
+        view_selection_token_variants=getattr(args, "view_selection_token_variants", False),
+        view_selection_prefix_tokens=getattr(args, "view_selection_prefix_tokens", False),
+    )
     settings = _query_encoding_settings(args, api, selection, eol_type=eol_type,
                                        calculate_type=calculate_type, sparse_manual=sparse_manual)
     views.require_equal(expected["pipeline_settings"], settings, "Adaptive query reuse")
@@ -1147,7 +1294,14 @@ def preflight(args, api, *, mark_output=True):
                                    image_mode=getattr(args, "retrieval_llava_image_mode", "anyres"),
                                    lora=args.retrieval_lora_model_path)
     validate_encoding_method(eol_type, "concat", False, args.task_type, family=identity["family"])
-    selection = views.load_selection(args.view_selection_file, identity=identity, dataset=args.dataset_name, view_selection_token_variants=getattr(args, "view_selection_token_variants", False), view_selection_prefix_tokens=getattr(args, "view_selection_prefix_tokens", False))
+    selection = views.load_selection(
+        args.view_selection_file,
+        identity=identity,
+        dataset=args.dataset_name,
+        view_selection_sampling_policy=getattr(args, "view_selection_sampling_policy", None),
+        view_selection_token_variants=getattr(args, "view_selection_token_variants", False),
+        view_selection_prefix_tokens=getattr(args, "view_selection_prefix_tokens", False),
+    )
     if stc.enabled(args) and views.is_overlap_selection(selection):
         raise ValueError("STC does not support overlap selections")
     if lens.enabled(args) and views.is_overlap_selection(selection):

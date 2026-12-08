@@ -79,6 +79,7 @@ import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
+from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -1349,7 +1350,13 @@ def _qwen_encoding_settings(args, eol_type, calculate_type, sparse_manual):
                     query_type=args.query_type, dtype=args.retrieval_dtype)
     if getattr(args, "adaptive_views", False):
         from adaptive_views import load_selection
-        settings["adaptive_selection"] = load_selection(args.view_selection_file, view_pmi_prior_prompt_mode=getattr(args, "view_pmi_prior_prompt_mode", None), view_selection_token_variants=getattr(args, "view_selection_token_variants", False), view_selection_prefix_tokens=getattr(args, "view_selection_prefix_tokens", False))["fingerprint"]
+        settings["adaptive_selection"] = load_selection(
+            args.view_selection_file,
+            view_pmi_prior_prompt_mode=getattr(args, "view_pmi_prior_prompt_mode", None),
+            view_selection_sampling_policy=getattr(args, "view_selection_sampling_policy", None),
+            view_selection_token_variants=getattr(args, "view_selection_token_variants", False),
+            view_selection_prefix_tokens=getattr(args, "view_selection_prefix_tokens", False),
+        )["fingerprint"]
     return settings
 
 
@@ -3137,6 +3144,55 @@ def _ranker_dataset_maps(dataset: Any, args: argparse.Namespace) -> tuple[Any, A
     return dataset.text_dict, img_filepath_map, dataset.img_dict
 
 
+def _dataset_image_prior_example_pool(args: argparse.Namespace, dataset: Any) -> list[dict[str, Any]]:
+    """Select rerank-prior examples independently from view-selection samples."""
+    from qwen_vl_pipeline import dataset_records
+
+    if args.task_type == "ir" and args.query_type == "image":
+        records = dataset_records(dataset, "ir", "image")
+        require_pair = False
+    elif args.task_type == "it2t":
+        records = dataset_records(dataset, "it2t", "query")
+        require_pair = True
+    else:
+        raise ValueError(
+            "Dataset-image reranking priors support only image-to-text IR and it2t"
+        )
+    pool = []
+    seen = set()
+    for record in records:
+        identifier = _normalise_id(record.get("id"))
+        image = record.get("image")
+        if not identifier or image is None:
+            raise ValueError("Dataset-image prior examples require nonempty IDs and images")
+        text = _plain_text(record.get("text", "")) if require_pair else None
+        if require_pair and not text.strip():
+            raise ValueError("it2t dataset-image prior examples require paired text")
+        if isinstance(image, (str, Path)):
+            image_key = ("path", str(Path(image).expanduser().resolve()))
+        elif isinstance(image, dict):
+            payload = image.get("bytes") or image.get("path")
+            image_key = (
+                ("bytes", sha256(bytes(payload)).hexdigest())
+                if isinstance(payload, (bytes, bytearray, memoryview))
+                else ("path", str(Path(payload).expanduser().resolve()))
+                if payload
+                else ("id", identifier)
+            )
+        elif isinstance(image, (bytes, bytearray, memoryview)):
+            image_key = ("bytes", sha256(bytes(image)).hexdigest())
+        else:
+            image_key = ("id", identifier)
+        key = (image_key, text) if require_pair else image_key
+        if key in seen:
+            continue
+        seen.add(key)
+        pool.append(dict(id=identifier, image=image, text=text))
+    if not pool:
+        raise ValueError("Dataset-image reranking priors found no usable examples")
+    return pool
+
+
 def _native_ranker_run(args: argparse.Namespace, dataset: Any, run: Run) -> Any:
     """Translate persisted string IDs back to native dataset keys for Reranker."""
 
@@ -3196,8 +3252,13 @@ def _dispatch_stage3_rerank(
             modify_type=args.modify_type,
             use_rerank_prior_cache=getattr(args, "use_rerank_prior_cache", False),
             rerank_prior_cache_dir=getattr(args, "rerank_prior_cache_dir", None),
+            rerank_prior_mode=getattr(args, "rerank_prior_mode", "text_only"),
+            ranker_llava_image_mode=getattr(args, "ranker_llava_image_mode", None),
         )
-        if search_args.use_rerank_prior_cache:
+        if (
+            search_args.use_rerank_prior_cache
+            or search_args.rerank_prior_mode != "text_only"
+        ):
             common_kwargs["prior_cache_prepared"] = True
         return ranker.caption_generation_rerank(
             hybrid_run,
@@ -3232,7 +3293,10 @@ def run_stage3(
     if args.ranker_run:
         if timing is not None:
             timing.source = "precomputed"
-        if getattr(args, "use_rerank_prior_cache", False) and (
+        if (
+            getattr(args, "use_rerank_prior_cache", False)
+            or getattr(args, "rerank_prior_mode", "text_only") != "text_only"
+        ) and (
             distributed_context is None or distributed_context.is_main
         ):
             tqdm.write("[prior-cache] skipped: Stage 3 uses a precomputed ranker run.")
@@ -3280,19 +3344,44 @@ def run_stage3(
         fp16=args.ranker_dtype == "float16",
         task_type=args.task_type,
     )
+    prior_mode = getattr(args, "rerank_prior_mode", "text_only")
+    use_prior_cache = (
+        getattr(args, "use_rerank_prior_cache", False)
+        or prior_mode == "dataset_image_precomputed"
+    )
+    args.use_rerank_prior_cache = use_prior_cache
 
     reranked: Any = {}
     try:
-        if getattr(args, "use_rerank_prior_cache", False):
+        needs_prior_preparation = (
+            use_prior_cache
+            or prior_mode != "text_only"
+        )
+        if needs_prior_preparation:
+            example_pool = (
+                _dataset_image_prior_example_pool(args, dataset)
+                if prior_mode != "text_only"
+                else None
+            )
             search_args = SimpleNamespace(
-                modify_type=args.modify_type, use_rerank_prior_cache=True,
+                modify_type=args.modify_type,
+                use_rerank_prior_cache=use_prior_cache,
                 rerank_prior_cache_dir=args.rerank_prior_cache_dir,
+                rerank_prior_mode=prior_mode,
+                ranker_llava_image_mode=getattr(args, "ranker_llava_image_mode", None),
             )
             with timing.measure("prior_cache_prepare", model=model, core=False) if timing is not None else nullcontext():
                 prior_report = ranker.prepare_caption_prior_cache(
                     data_args, training_args, model_args, search_args,
                     args.rerank_batch_size, args.rerank_template, args.rerank_type,
+                    prior_mode=prior_mode,
+                    example_pool=example_pool,
+                    example_mode=getattr(args, "rerank_prior_example_mode", "fixed"),
+                    examples=getattr(args, "rerank_prior_examples", 2),
+                    example_max_tokens=getattr(args, "rerank_prior_example_max_tokens", 0),
+                    example_seed=getattr(args, "rerank_prior_seed", 42),
                 )
+            args._rerank_prior_report = prior_report
             if timing is not None:
                 timing.prior_cache = prior_report
         with _compute_scope(timing if hybrid_run else None, "reranking", model=model):
@@ -3713,6 +3802,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--view-probability-mass-threshold", "--view_probability_mass_threshold", type=float, default=None,
                         help="Require the encoding probability threshold (default 0.9 when enabled)")
     parser.add_argument("--view-selection-file", help="Locked selection JSON written by encode_adaptive_views.py.")
+    from adaptive_views import SAMPLING_POLICIES
+    parser.add_argument("--view-selection-sampling-policy",
+                        choices=SAMPLING_POLICIES, default=None,
+                        help="Must match the locked selection; omitted values inherit its sampling policy.")
     parser.add_argument("--view-selection-run-id", default=None, help="Optional shuffle run identifier; must match the locked selection file")
     parser.add_argument("--val-view-selection-file", help="Validation dataset selection; defaults to target selection for the same dataset.")
     return parser
@@ -3831,6 +3924,14 @@ def main() -> None:
     parser.set_defaults(view_selection_token_variants=os.environ.get("USE_VIEW_TOKEN_VARIANTS", "false"), view_selection_prefix_tokens=os.environ.get("USE_VIEW_PREFIX_TOKENS", "false"),
                         view_pmi_prior_prompt_mode=os.environ.get("VIEW_PMI_PRIOR_PROMPT_MODE") or None)
     args = parser.parse_args()
+    from adaptive_views import requested_sampling_policy
+    try:
+        args.view_selection_sampling_policy = requested_sampling_policy(
+            args.view_selection_sampling_policy,
+            use_environment=True,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.view_selection_prefix_tokens:
         from adaptive_views import resolve_prefix_tokens, validate_prefix_model
         resolve_prefix_tokens(True, token_variants=args.view_selection_token_variants)
@@ -4166,9 +4267,16 @@ def main() -> None:
                 metadata["files"].extend(["stage2_alpha_sweep.csv", "alpha_selection.json"])
             if getattr(args, "adaptive_views", False):
                 from adaptive_views import load_selection
-                selection = load_selection(args.view_selection_file, view_pmi_prior_prompt_mode=getattr(args, "view_pmi_prior_prompt_mode", None), view_selection_token_variants=getattr(args, "view_selection_token_variants", False), view_selection_prefix_tokens=getattr(args, "view_selection_prefix_tokens", False))
+                selection = load_selection(
+                    args.view_selection_file,
+                    view_pmi_prior_prompt_mode=getattr(args, "view_pmi_prior_prompt_mode", None),
+                    view_selection_sampling_policy=getattr(args, "view_selection_sampling_policy", None),
+                    view_selection_token_variants=getattr(args, "view_selection_token_variants", False),
+                    view_selection_prefix_tokens=getattr(args, "view_selection_prefix_tokens", False),
+                )
                 metadata["adaptive_views"] = dict(selection_file=str(Path(args.view_selection_file).resolve()),
                                                    selection_modality=selection["selection_modality"],
+                                                   sampling_policy=selection.get("sampling", {}).get("sampling_policy", "legacy"),
                                                    selected=selection["selected"], views_fingerprint=selection["views_fingerprint"])
                 if selection.get("calibration"):
                     metadata["adaptive_views"]["selection_calibration"] = selection["calibration"]["configuration"]

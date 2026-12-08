@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/view_selection_sampling_policy.sh"
 # STC sparse vocabulary compression; false preserves the original sparse representation.
 USE_STC_SPARSE="${USE_STC_SPARSE-false}"
 STC_ALGORITHM="${STC_ALGORITHM-agglomerative}" # agglomerative / minibatch_kmeans

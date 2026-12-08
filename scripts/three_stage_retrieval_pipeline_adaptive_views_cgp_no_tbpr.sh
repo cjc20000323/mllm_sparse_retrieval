@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/view_selection_sampling_policy.sh"
 # CGP: what_caption_generation pointwise reranking; no correction or prior cache for any query direction.
 export USE_RERANK_PRIOR_CACHE=false
 # STC sparse vocabulary compression; false preserves the original sparse representation.

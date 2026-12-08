@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/view_selection_sampling_policy.sh"
 # RGP: query_relevant or reverse_query_relevant; no text-prior correction or prior cache.
 export USE_RERANK_PRIOR_CACHE=false
 # STC sparse vocabulary compression; false preserves the original sparse representation.

@@ -1,6 +1,9 @@
 from contextlib import nullcontext
+import hashlib
 from pathlib import Path
+import random
 import time
+from typing import Any, cast
 
 import torch
 import torch.distributed as dist
@@ -12,7 +15,10 @@ from rerank_batching import (
     mean_target_nll, move_batch, target_labels, validate_rerank_batch_size,
 )
 from rerank_prior_cache import (
-    candidate_key, load_or_build_prior_cache, prior_metadata, validate_prior_cache_options,
+    DATASET_IMAGE_PRIOR_MODES, PRIOR_MODE_DATASET_IMAGE_PRECOMPUTED,
+    PRIOR_MODE_TEXT_ONLY,
+    candidate_key, load_or_build_prior_cache, prior_metadata,
+    validate_prior_cache_options, validate_rerank_prior_options,
 )
 
 
@@ -356,8 +362,10 @@ class Reranker:
             groups.append(group)
         return groups
 
-    def _processor_batch(self, texts, image_groups):
+    def _processor_batch(self, texts, image_groups, *, truncation=None):
         kwargs = dict(text=texts, padding=True, return_tensors='pt')
+        if truncation is not None:
+            kwargs['truncation'] = truncation
         if image_groups and any(image_groups):
             # Native LLaVA/Qwen processors consume images in placeholder order.
             # OneVision additionally requires explicit per-sample grouping.
@@ -389,12 +397,12 @@ class Reranker:
         scores = logits[:, answer_ids].softmax(dim=-1)[:, 0]
         return scores.detach().cpu().tolist()
 
-    def _caption_scores(self, requests, *, text_only=False):
+    def _caption_scores(self, requests, *, text_only=False, truncation=None):
         prefixes = [item.text_only_prefix if text_only else item.prefix for item in requests]
         texts = [prefix + item.text[len(item.prefix):] for prefix, item in zip(prefixes, requests)]
         groups = [] if text_only else self._batch_images(requests)
-        inputs = self._processor_batch(texts, groups)
-        prefix_inputs = self._processor_batch(prefixes, groups)
+        inputs = self._processor_batch(texts, groups, truncation=truncation)
+        prefix_inputs = self._processor_batch(prefixes, groups, truncation=truncation)
         labels = target_labels(inputs['input_ids'], inputs['attention_mask'], prefix_inputs['input_ids'], prefix_inputs['attention_mask'])
         del prefix_inputs
         inputs = move_batch(inputs, self.model.device)
@@ -402,9 +410,293 @@ class Reranker:
         scores = mean_target_nll(output.logits, labels, inputs['attention_mask'])
         return scores.detach().cpu().tolist()
 
+    @staticmethod
+    def _prior_image_identity(source):
+        if isinstance(source, dict):
+            source = source.get("bytes") or source.get("path")
+        if isinstance(source, (bytes, bytearray, memoryview)):
+            payload = bytes(source)
+            return {"kind": "bytes", "sha256": hashlib.sha256(payload).hexdigest()}
+        if isinstance(source, (str, Path)):
+            path = Path(source).expanduser().resolve()
+            if not path.is_file():
+                raise ValueError(f"Dataset-image prior example does not exist: {path}")
+            return {
+                "kind": "path",
+                "path": str(path),
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            }
+        if isinstance(source, Image.Image):
+            digest = hashlib.sha256(source.tobytes()).hexdigest()
+            return {
+                "kind": "pil",
+                "sha256": digest,
+                "mode": source.mode,
+                "size": list(source.size),
+            }
+        raise ValueError(
+            "Dataset-image prior examples require image bytes, a file path or a PIL image"
+        )
+
+    @classmethod
+    def _dataset_image_prior_manifest(cls, examples, task_type):
+        manifest = []
+        for example in examples:
+            row = {
+                "id": str(example["id"]),
+                "image": cls._prior_image_identity(example["image"]),
+            }
+            if task_type == "it2t":
+                text = example.get("text")
+                if not isinstance(text, str) or not text.strip():
+                    raise ValueError("it2t dataset-image prior examples require paired text")
+                row["text_sha256"] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            manifest.append(row)
+        return manifest
+
+    @staticmethod
+    def _dataset_image_prior_prompt(template, example, task_type):
+        if task_type == "it2t":
+            text = example.get("text")
+            if not isinstance(text, str) or not text.strip() or "<sent>" not in template:
+                raise ValueError("it2t dataset-image prior requires a paired example text")
+            return template.replace("<sent>", text)
+        if "<sent>" in template:
+            raise ValueError("Image-to-text dataset priors cannot use an unresolved sentence placeholder")
+        return template
+
+    def _dataset_image_prior_requests(self, candidate_id, candidate_text, template, examples, task_type):
+        requests = []
+        for example in examples:
+            prefix = self._dataset_image_prior_prompt(template, example, task_type)
+            requests.append(RerankRequest(
+                candidate_id,
+                prefix + candidate_text,
+                (example["image"],),
+                prefix,
+            ))
+        return requests
+
+    def _dataset_image_prior_context_limit(self, requested_max_tokens):
+        text_config = getattr(getattr(self.model, "config", None), "text_config",
+                              getattr(self.model, "config", None))
+        model_limit = getattr(text_config, "max_position_embeddings", None)
+        if type(model_limit) is not int or model_limit < 2:
+            raise ValueError(
+                "Dataset-image reranking priors require max_position_embeddings"
+            )
+        tokenizer_limit = getattr(
+            getattr(self.processor, "tokenizer", self.processor),
+            "model_max_length",
+            None,
+        )
+        if type(tokenizer_limit) is int and 1 < tokenizer_limit < model_limit:
+            model_limit = tokenizer_limit
+        if type(requested_max_tokens) is not int or requested_max_tokens < 0:
+            raise ValueError("Rerank prior example max tokens must be nonnegative")
+        return min(model_limit, requested_max_tokens) if requested_max_tokens else model_limit
+
+    def _dataset_image_prior_examples_fit(self, examples, candidate_text, template,
+                                          task_type, input_limit):
+        requests = self._dataset_image_prior_requests(
+            "__prior_probe__", candidate_text, template, examples, task_type,
+        )
+        inputs = self._processor_batch(
+            [item.text for item in requests], self._batch_images(requests),
+            truncation=False,
+        )
+        return int(inputs["input_ids"].shape[1]) <= input_limit
+
+    def _dataset_image_prior_request_tokens(self, examples, candidate_text, template,
+                                            task_type):
+        """Return each independent prior request's valid token count."""
+        requests = self._dataset_image_prior_requests(
+            "__prior_probe__", candidate_text, template, examples, task_type,
+        )
+        inputs = self._processor_batch(
+            [item.text for item in requests], self._batch_images(requests),
+            truncation=False,
+        )
+        attention_mask = inputs["attention_mask"]
+        if getattr(attention_mask, "ndim", None) != 2:
+            raise ValueError(
+                "Dataset-image prior token budgeting requires a 2D attention mask"
+            )
+        if int(attention_mask.shape[0]) != len(requests):
+            raise ValueError(
+                "Dataset-image prior token budgeting lost a sample-to-image mapping"
+            )
+        return [int(value) for value in attention_mask.sum(dim=1).tolist()]
+
+    def _select_dataset_image_prior_examples(
+        self, pool, candidate_texts, template, task_type, *, example_mode,
+        examples, max_tokens, seed, probe_batch_size=1, progress_factory=tqdm,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        if example_mode not in {"fixed", "auto"}:
+            raise ValueError("Rerank prior example mode must be fixed or auto")
+        if type(examples) is not int or examples < 1:
+            raise ValueError("Rerank prior examples must be a positive integer")
+        if type(seed) is not int:
+            raise ValueError("Rerank prior seed must be an integer")
+        if type(probe_batch_size) is not int or probe_batch_size < 1:
+            raise ValueError("Rerank prior probe batch size must be a positive integer")
+        if not pool:
+            raise ValueError("Dataset-image reranking priors found an empty example pool")
+        candidates = [text for text in candidate_texts if isinstance(text, str) and text.strip()]
+        if not candidates:
+            raise ValueError("Dataset-image reranking priors require candidate corpus text")
+        ordered = list(pool)
+        random.Random(f"rerank-dataset-image-prior/{seed}/{task_type}").shuffle(ordered)
+        input_limit = self._dataset_image_prior_context_limit(max_tokens)
+        tokenizer = getattr(self.processor, "tokenizer", self.processor)
+        longest = max(
+            candidates,
+            key=lambda text: len(tokenizer.encode(text, add_special_tokens=False)),
+        )
+        if example_mode == "fixed":
+            selected = ordered[:min(examples, len(ordered))]
+            if not self._dataset_image_prior_examples_fit(
+                    selected, longest, template, task_type, input_limit):
+                raise ValueError(
+                    "Dataset-image prior examples and the longest corpus target exceed "
+                    f"the rerank input limit {input_limit}"
+                )
+            actual = len(selected)
+            sampling = dict(
+                mode=example_mode,
+                requested_count=examples,
+                actual_count=actual,
+                seed=seed,
+                max_tokens=max_tokens,
+                input_limit=input_limit,
+                pool_size=len(ordered),
+            )
+        else:
+            # Each prior request contains one image and is scored independently.
+            # Use the longest corpus target once to bound the sample-set budget.
+            progress = (
+                progress_factory(
+                    total=input_limit,
+                    desc="[prior-select] auto examples",
+                    unit="token",
+                    dynamic_ncols=True,
+                    disable=not _is_main_process(),
+                )
+                if progress_factory is not None
+                else None
+            )
+            selected = []
+            selected_tokens = 0
+            stop_reason = None
+            rejected_tokens = None
+            try:
+                for start in range(0, len(ordered), probe_batch_size):
+                    probe = ordered[start:start + probe_batch_size]
+                    token_counts = self._dataset_image_prior_request_tokens(
+                        probe, longest, template, task_type,
+                    )
+                    if len(token_counts) != len(probe):
+                        raise ValueError(
+                            "Dataset-image prior token budgeting returned the wrong sample count"
+                        )
+                    for example, token_count in zip(probe, token_counts):
+                        if selected_tokens + token_count > input_limit:
+                            stop_reason = "token_budget"
+                            rejected_tokens = token_count
+                            break
+                        selected.append(example)
+                        selected_tokens += token_count
+                        if progress is not None:
+                            progress.set_postfix(
+                                examples=len(selected), pool=len(ordered), refresh=False,
+                            )
+                            progress.update(token_count)
+                    if stop_reason is not None:
+                        break
+                if not selected:
+                    raise ValueError(
+                        "One dataset-image prior request exceeds the sampling-set token budget: "
+                        f"id={ordered[0]['id']!r}, tokens={rejected_tokens}, "
+                        f"input_limit={input_limit}"
+                    )
+                if stop_reason is None:
+                    stop_reason = "pool_exhausted"
+            finally:
+                if progress is not None:
+                    progress.close()
+            actual = len(selected)
+            sampling = dict(
+                mode=example_mode,
+                requested_count=examples,
+                actual_count=actual,
+                seed=seed,
+                max_tokens=max_tokens,
+                input_limit=input_limit,
+                pool_size=len(ordered),
+                selection_version="dataset_image_total_tokens_v2",
+                token_budget_scope="sampling_set_total_tokens",
+                probe_batch_size=probe_batch_size,
+                selected_tokens=selected_tokens,
+                stop_reason=stop_reason,
+            )
+            if progress_factory is not None and _is_main_process():
+                print(
+                    f"[prior-select] auto selected={actual} tokens={selected_tokens} "
+                    f"input_limit={input_limit} pool={len(ordered)} stop={stop_reason}",
+                    flush=True,
+                )
+        return selected, sampling
+
+    def _dataset_image_prior_nll(
+        self,
+        candidates: list[tuple[Any, str]],
+        template: str,
+        examples: list[dict[str, Any]],
+        task_type: str,
+        batch_size: int,
+    ) -> list[float]:
+        validate_rerank_batch_size(batch_size)
+        expanded: list[tuple[int, RerankRequest]] = []
+        for candidate_index, (candidate_id, candidate_text) in enumerate(candidates):
+            requests = self._dataset_image_prior_requests(
+                candidate_id, candidate_text, template, examples, task_type,
+            )
+            expanded.extend((candidate_index, request) for request in requests)
+        totals: list[float] = [0.0] * len(candidates)
+        counts: list[int] = [0] * len(candidates)
+        for start in range(0, len(expanded), batch_size):
+            batch = expanded[start:start + batch_size]
+            values = self._caption_scores(
+                [item for _, item in batch], truncation=False,
+            )
+            if len(values) != len(batch):
+                raise ValueError("Dataset-image prior scoring lost an example/candidate pair")
+            for (candidate_index, _), value in zip(batch, values):
+                score = float(value)
+                if not torch.isfinite(torch.tensor(score)):
+                    raise ValueError("Dataset-image prior produced a non-finite NLL")
+                totals[candidate_index] += score
+                counts[candidate_index] += 1
+        if any(count != len(examples) for count in counts):
+            raise ValueError("Dataset-image prior did not score every selected example")
+        return [total / count for total, count in zip(totals, counts)]
+
+    def _dataset_image_prior_scorer(self, batch_requests, template, examples, task_type, batch_size):
+        candidates = []
+        for item in batch_requests:
+            if item.candidate_id not in self.text_map:
+                raise ValueError(
+                    f"Missing corpus text for dataset-image prior candidate {item.candidate_id!r}"
+                )
+            candidates.append((item.candidate_id, self.text_map[item.candidate_id]))
+        return self._dataset_image_prior_nll(
+            candidates, template, examples, task_type, batch_size,
+        )
+
     def _batch_rerank(self, fusion_run, task_type, template, batch_size, prompt_type,
                       data_args, *, rerank_num, caption=False, modify_type='no', log_likelihood=False,
-                      progress_observer=None, prior_scores=None):
+                      progress_observer=None, prior_scores=None,
+                      prior_mode=PRIOR_MODE_TEXT_ONLY, prior_scorer=None):
         validate_rerank_batch_size(batch_size)
         if not fusion_run and progress_observer is None:
             return {}
@@ -420,20 +712,46 @@ class Reranker:
                 result[query_id] = {}
                 continue
             requests = self._requests(query_id, candidates, task_type, template, prompt_type, caption=caption)
-            scores = [None] * len(requests)
+            scores: list[float | None] = [None] * len(requests)
             for batch in _stage3_candidate_progress(list(indexed_batches(requests, batch_size, key=lambda item: len(item.images)))):
                 batch_requests = [item for _, item in batch]
                 if caption:
                     values = [-score for score in self._caption_scores(batch_requests)]
-                    if modify_type == 'modify_single' and all(item.text_only_prefix is not None for item in batch_requests):
-                        if prior_scores is None:
-                            baseline = self._caption_scores(batch_requests, text_only=True)
-                        else:
+                    if modify_type == 'modify_single':
+                        if prior_mode in DATASET_IMAGE_PRIOR_MODES:
+                            if prior_scores is None:
+                                if prior_scorer is None:
+                                    raise ValueError('Dataset-image prior scorer was not prepared')
+                                baseline = prior_scorer(batch_requests)
+                            else:
+                                baseline = [
+                                    prior_scores[candidate_key(item.candidate_id)]
+                                    for item in batch_requests
+                                ]
+                            if len(baseline) != len(batch_requests):
+                                raise ValueError(
+                                    'Dataset-image prior must return one score per candidate'
+                                )
                             for item in batch_requests:
-                                if item.text_only_prefix != template or item.text[len(item.prefix):] != self._caption_prior_texts[item.candidate_id]:
-                                    raise ValueError('Cached prior input differs from the existing text-only scoring input')
-                            baseline = [prior_scores[candidate_key(item.candidate_id)] for item in batch_requests]
-                        values = [score + text_score for score, text_score in zip(values, baseline)]
+                                target = item.text[len(item.prefix):]
+                                expected = self._caption_prior_texts[item.candidate_id]
+                                if target != expected:
+                                    raise ValueError(
+                                        'Cached dataset-image prior input differs from the current candidate text'
+                                    )
+                            values = [
+                                score + prior_score
+                                for score, prior_score in zip(values, baseline)
+                            ]
+                        elif all(item.text_only_prefix is not None for item in batch_requests):
+                            if prior_scores is None:
+                                baseline = self._caption_scores(batch_requests, text_only=True)
+                            else:
+                                for item in batch_requests:
+                                    if item.text_only_prefix != template or item.text[len(item.prefix):] != self._caption_prior_texts[item.candidate_id]:
+                                        raise ValueError('Cached prior input differs from the existing text-only scoring input')
+                                baseline = [prior_scores[candidate_key(item.candidate_id)] for item in batch_requests]
+                            values = [score + text_score for score, text_score in zip(values, baseline)]
                 else:
                     score_type = 'relevant' if task_type == 'cir' else prompt_type
                     values = self._pointwise_scores(batch_requests, score_type, log_likelihood)
@@ -1047,13 +1365,19 @@ class Reranker:
 
     def prepare_caption_prior_cache(self, data_args, training_args, model_args, search_args,
                                     rerank_batch_size=1, rerank_prompt_type='caption_generation',
-                                    rerank_type='pointwise'):
+                                    rerank_type='pointwise', *,
+                                    prior_mode=PRIOR_MODE_TEXT_ONLY, example_pool=None,
+                                    example_mode='fixed', examples=2,
+                                    example_max_tokens=0, example_seed=42):
         enabled = getattr(search_args, 'use_rerank_prior_cache', False)
-        if not enabled:
+        if prior_mode == PRIOR_MODE_TEXT_ONLY and not enabled:
             return None
         prepare_started = time.perf_counter()
-        validate_prior_cache_options(enabled, search_args.modify_type, rerank_prompt_type,
-                                     training_args.task_type, self.query_type, rerank_type)
+        validate_rerank_prior_options(prior_mode, search_args.modify_type, rerank_prompt_type,
+                                      training_args.task_type, self.query_type, rerank_type)
+        if enabled:
+            validate_prior_cache_options(True, search_args.modify_type, rerank_prompt_type,
+                                         training_args.task_type, self.query_type, rerank_type)
         validate_rerank_batch_size(rerank_batch_size)
         configure_rerank_processor(self.model, self.processor, data_args.reps_loc)
         template = self._caption_template(training_args, model_args, rerank_prompt_type)
@@ -1067,24 +1391,90 @@ class Reranker:
         candidates.sort(key=lambda item: item[0])
         if not candidates:
             raise ValueError('Cannot precompute a prior for an empty candidate pool')
-        metadata = prior_metadata(
-            self.model, self.processor, model_args, training_args, data_args,
-            dataset=self.data_name, query_type=self.query_type, template_name=rerank_prompt_type,
-            prefix=template, candidates=candidates,
-        )
+        selected_examples = None
+        example_manifest = None
+        example_sampling = None
+        if prior_mode == PRIOR_MODE_TEXT_ONLY:
+            metadata = prior_metadata(
+                self.model, self.processor, model_args, training_args, data_args,
+                dataset=self.data_name, query_type=self.query_type, template_name=rerank_prompt_type,
+                prefix=template, candidates=candidates,
+            )
 
-        def score_batch(batch):
-            requests = [RerankRequest(key, template + text, (), template, template) for key, text in batch]
-            return self._caption_scores(requests, text_only=True)
+            def score_batch(batch):
+                requests = [RerankRequest(key, template + text, (), template, template) for key, text in batch]
+                return self._caption_scores(requests, text_only=True)
+        else:
+            if example_pool is None:
+                raise ValueError(
+                    "Dataset-image prior preparation requires an independent example pool"
+                )
+            selected_examples, example_sampling = self._select_dataset_image_prior_examples(
+                example_pool,
+                [text for _, text in candidates],
+                template,
+                training_args.task_type,
+                example_mode=example_mode,
+                examples=examples,
+                max_tokens=example_max_tokens,
+                seed=example_seed,
+                probe_batch_size=rerank_batch_size,
+                progress_factory=tqdm,
+            )
+            if selected_examples is None:
+                raise RuntimeError("Dataset-image prior example selection produced no examples")
+            typed_examples = cast(list[dict[str, Any]], selected_examples)
+            example_manifest = self._dataset_image_prior_manifest(
+                selected_examples, training_args.task_type,
+            )
+            metadata = prior_metadata(
+                self.model, self.processor, model_args, training_args, data_args,
+                dataset=self.data_name, query_type=self.query_type,
+                template_name=rerank_prompt_type, prefix=template, candidates=candidates,
+                prior_mode=prior_mode, example_manifest=example_manifest,
+                example_sampling=example_sampling,
+                image_mode=getattr(search_args, "ranker_llava_image_mode", None),
+            )
 
-        with torch.no_grad(), torch.cuda.amp.autocast() if training_args.fp16 else nullcontext():
-            self._caption_prior_scores, self.prior_cache_report = load_or_build_prior_cache(
-                metadata, candidates, score_batch, rerank_batch_size,
-                cache_dir=getattr(search_args, 'rerank_prior_cache_dir', None), progress_factory=tqdm,
+            def score_batch(batch):
+                return self._dataset_image_prior_nll(
+                    batch, template, typed_examples, training_args.task_type,
+                    rerank_batch_size,
+                )
+
+        if enabled:
+            with torch.no_grad(), torch.amp.autocast("cuda") if training_args.fp16 else nullcontext():
+                self._caption_prior_scores, self.prior_cache_report = load_or_build_prior_cache(
+                    metadata, candidates, score_batch, rerank_batch_size,
+                    cache_dir=getattr(search_args, 'rerank_prior_cache_dir', None),
+                    progress_factory=tqdm,
+                )
+        else:
+            self._caption_prior_scores = None
+            self.prior_cache_report = dict(
+                enabled=True,
+                execution="online",
+                candidate_count=len(candidates),
+                scoring=metadata["scoring"],
             )
         self._caption_prior_template = template
         self._caption_prior_texts = dict(self.text_map)
+        self._caption_prior_mode = prior_mode
+        self._caption_prior_examples = selected_examples
         self.prior_cache_report['prepare_seconds'] = time.perf_counter() - prepare_started
+        if prior_mode != PRIOR_MODE_TEXT_ONLY:
+            self.prior_cache_report.update(
+                execution=("precomputed" if enabled else "online"),
+                prior_mode=prior_mode,
+                example_sampling=example_sampling,
+                example_manifest=example_manifest,
+            )
+        if not enabled and prior_mode != PRIOR_MODE_TEXT_ONLY and _is_main_process():
+            print(
+                f"[prior-online] examples={example_sampling['actual_count']} "
+                f"candidates={len(candidates)} mode={prior_mode}",
+                flush=True,
+            )
         return self.prior_cache_report
 
     def caption_generation_rerank(self, fusion_run, rerank_type, rerank_num, data_args, training_args, model_args,
@@ -1094,17 +1484,45 @@ class Reranker:
         if (is_native_qwen_model(getattr(self, 'model', None)) or any(name in model_args.model_name_or_path for name in ('Qwen2-VL-', 'Qwen2.5-VL-', 'Qwen3-VL-'))) and rerank_type != 'pointwise':
             raise ValueError('Qwen listwise reranking has no implemented scoring definition')
         template = self._caption_template(training_args, model_args, rerank_prompt_type)
+        prior_mode = getattr(search_args, 'rerank_prior_mode', PRIOR_MODE_TEXT_ONLY)
+        validate_rerank_prior_options(prior_mode, search_args.modify_type, rerank_prompt_type,
+                                      training_args.task_type, self.query_type, rerank_type)
         prior_scores = None
-        if getattr(search_args, 'use_rerank_prior_cache', False):
-            validate_prior_cache_options(True, search_args.modify_type, rerank_prompt_type,
-                                         training_args.task_type, self.query_type, rerank_type)
-            if not prior_cache_prepared:
-                self.prepare_caption_prior_cache(data_args, training_args, model_args, search_args,
-                                                 rerank_batch_size, rerank_prompt_type, rerank_type)
-            if getattr(self, '_caption_prior_template', None) != template:
-                raise ValueError('Caption prior cache was not prepared for the current template')
-            prior_scores = self._caption_prior_scores
-        with torch.no_grad(), torch.cuda.amp.autocast() if training_args.fp16 else nullcontext():
+        prior_scorer = None
+        if prior_mode == PRIOR_MODE_TEXT_ONLY:
+            if getattr(search_args, 'use_rerank_prior_cache', False):
+                validate_prior_cache_options(True, search_args.modify_type, rerank_prompt_type,
+                                             training_args.task_type, self.query_type, rerank_type)
+                if not prior_cache_prepared:
+                    self.prepare_caption_prior_cache(
+                        data_args, training_args, model_args, search_args,
+                        rerank_batch_size, rerank_prompt_type, rerank_type,
+                    )
+                if getattr(self, '_caption_prior_template', None) != template:
+                    raise ValueError('Caption prior cache was not prepared for the current template')
+                prior_scores = self._caption_prior_scores
+        else:
+            examples = getattr(self, '_caption_prior_examples', None)
+            if (
+                getattr(self, '_caption_prior_mode', None) != prior_mode
+                or getattr(self, '_caption_prior_template', None) != template
+                or not isinstance(examples, list)
+                or not examples
+            ):
+                raise ValueError(
+                    'Dataset-image reranking prior was not prepared for the current mode/template/examples'
+                )
+            typed_examples = cast(list[dict[str, Any]], examples)
+            if prior_mode == PRIOR_MODE_DATASET_IMAGE_PRECOMPUTED:
+                if getattr(self, '_caption_prior_scores', None) is None:
+                    raise ValueError('Dataset-image prior cache did not produce candidate scores')
+                prior_scores = self._caption_prior_scores
+            else:
+                prior_scorer = lambda requests: self._dataset_image_prior_scorer(
+                    requests, template, typed_examples, training_args.task_type,
+                    rerank_batch_size,
+                )
+        with torch.no_grad(), torch.amp.autocast("cuda") if training_args.fp16 else nullcontext():
             return self._batch_rerank(
                 fusion_run, training_args.task_type, template,
                 rerank_batch_size, rerank_prompt_type, data_args,
@@ -1112,4 +1530,6 @@ class Reranker:
                 modify_type=search_args.modify_type,
                 progress_observer=progress_observer,
                 prior_scores=prior_scores,
+                prior_mode=prior_mode,
+                prior_scorer=prior_scorer,
             )

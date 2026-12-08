@@ -378,13 +378,16 @@ def discover_exact(settings, *, identity_loader=None, backend=None):
         for dataset, kind in product(settings.datasets, settings.kinds):
             task = GROUPS[settings.group]["datasets"][dataset]
             model, data, training = namespaces(context, family, dataset, task, kind)
-            selection_path, key, strategy = selection_location(context, model, data, training, identity)
+            selection_path, key, strategy = selection_location(
+                context, model, data, training, identity, backend=backend,
+            )
+            selection_mode = key["selection_modality"]
             print(f"Exact selection cache: {selection_path}\nSelection cache fingerprint: {digest(key)}", flush=True)
             if not selection_path.is_file():
                 details = dict(model=str(context.models[family]), data_root=str(context.roots["data"]),
                                dataset=dataset, split=context.selection_split, dtype=c["DTYPE"],
                                image_mode=c["LLAVA_IMAGE_MODE"], min_pixels=c["QWEN_MIN_PIXELS"], max_pixels=c["QWEN_MAX_PIXELS"],
-                               sampling=key["sampling"], modality=options.view_selection_modality,
+                               sampling=key["sampling"], modality=selection_mode,
                                pmi=options.view_selection_pmi, hierarchical=options.view_selection_hierarchical,
                                overlap=options.view_overlap_selection, run_id=c["VIEW_SELECTION_RUN_ID"])
                 details.update(example_mode=options.view_example_mode, example_max_tokens=options.view_example_max_tokens)
@@ -395,7 +398,10 @@ def discover_exact(settings, *, identity_loader=None, backend=None):
                                  "no other experiment is selected automatically")
             try:
                 selection = views.load_selection(selection_path, identity=identity, dataset=dataset,
-                                                 selection_modality=options.view_selection_modality,
+                                                 selection_modality=selection_mode,
+                                                 view_selection_sampling_policy=key["sampling"].get(
+                                                     "sampling_policy", "legacy",
+                                                 ),
                                                  view_selection_pmi=options.view_selection_pmi, view_pmi_prior_prompt_mode=getattr(options, "view_pmi_prior_prompt_mode", None),
                                                  view_selection_hierarchical=options.view_selection_hierarchical,
                                                  view_example_mode=options.view_example_mode,

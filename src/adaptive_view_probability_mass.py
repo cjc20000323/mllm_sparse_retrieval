@@ -272,11 +272,13 @@ class ProbabilityMassStrategy:
         pool_mode = views.options_pool_mode(options)
         shuffle = views.option_shuffle.for_options(options, identity, dataset, views.view_pool(pool_mode))
         sampling = views.selection_sampling(options, mode, model_config=model.config)
+        source_fingerprint = sampling.get("source_corpus_fingerprint")
         key = views.selection_cache_key(identity, dataset, source_split, mode, sampling,
-            options.adaptive_data_root, prior_prompt_mode=getattr(options, "view_pmi_prior_prompt_mode", None), pmi=views.resolve_pmi(options.view_selection_pmi), shuffle=shuffle, pool_mode=pool_mode, token_variants=getattr(options, "view_selection_token_variants", False), prefix_tokens=getattr(options, "view_selection_prefix_tokens", False))
+            options.adaptive_data_root, prior_prompt_mode=getattr(options, "view_pmi_prior_prompt_mode", None), pmi=views.resolve_pmi(options.view_selection_pmi), shuffle=shuffle, pool_mode=pool_mode, token_variants=getattr(options, "view_selection_token_variants", False), prefix_tokens=getattr(options, "view_selection_prefix_tokens", False), source_fingerprint=source_fingerprint)
         path = views.selection_cache_path(self.data.sparse_output_dir, self.model_args.model_name_or_path, dataset, key)
         if path.is_file():
             source = views.load_selection(path, identity=identity, dataset=dataset, selection_modality=mode,
+                view_selection_sampling_policy=getattr(options, "view_selection_sampling_policy", None),
                 view_selection_pmi=views.resolve_pmi(options.view_selection_pmi), view_pmi_prior_prompt_mode=getattr(options, "view_pmi_prior_prompt_mode", None), view_selection_hierarchical=pool_mode is not None,
                 view_example_mode=options.view_example_mode, view_example_max_tokens=options.view_example_max_tokens,
                 view_probability_mass=False, view_selection_token_variants=getattr(options, "view_selection_token_variants", False), view_selection_prefix_tokens=getattr(options, "view_selection_prefix_tokens", False))

@@ -20,6 +20,13 @@ from types import SimpleNamespace
 from typing import Any, Callable, cast, TypeVar
 
 import numpy as np
+from rerank_prior_cache import (
+    DATASET_IMAGE_PRIOR_MODES,
+    PRIOR_MODE_DATASET_IMAGE_PRECOMPUTED,
+    PRIOR_MODE_TEXT_ONLY,
+    RERANK_PRIOR_MODES,
+    validate_rerank_prior_options,
+)
 from view_position_mode import (
     DEFAULT_VIEW_POSITION_MODE,
     TARGET_LLAVA_FAMILIES,
@@ -46,6 +53,12 @@ STAGE2_SCORERS = ("aligned", "maxsim", *VIEW_SCORERS_WITH_WHOLE, *MEAN_SCORERS)
 WHOLE_SCORERS = (MEAN_WITH_WHOLE, *VIEW_SCORERS_WITH_WHOLE)
 RETRIEVAL_ACTIONS = ("encode", "prepare", "search", "all")
 VIEW_SELECTION_MODES = ("probability_mass", "all")
+VIEW_SELECTION_SAMPLING_POLICIES = (
+    "legacy",
+    "corpus_multiround",
+    "corpus_single_fixed",
+    "corpus_single_auto",
+)
 ALL_VIEWS_STRATEGY = "all_hierarchical_views"
 ResultT = TypeVar("ResultT")
 
@@ -144,6 +157,15 @@ def multi_scorer_configuration(args, *, include_rankers=True) -> dict[str, Any]:
         "stage2_scorer", "stage2_scorers",
         "ranker_model_name_or_path", "ranker_model_name_or_paths",
     }
+    if getattr(args, "rerank_prior_mode", "text_only") == "text_only":
+        ignored.update({
+            "rerank_prior_mode",
+            "rerank_prior_example_mode",
+            "rerank_prior_examples",
+            "rerank_prior_example_max_tokens",
+            "rerank_prior_seed",
+            "rerank_prior_cache_dir",
+        })
     arguments_config = {
         name: json_configuration_value(value)
         for name, value in vars(args).items()
@@ -240,12 +262,21 @@ def arguments(argv=None):
     parser.add_argument("--view-selection-mode", choices=VIEW_SELECTION_MODES, default="probability_mass",
                         help="probability_mass selects a cumulative-probability prefix; "
                              "all encodes all ten hierarchical A-J views")
+    parser.add_argument("--view-selection-sampling-policy",
+                        choices=VIEW_SELECTION_SAMPLING_POLICIES, default=None,
+                        help="legacy preserves current sampling; corpus_* policies sample corpus-only "
+                             "multiround or one fixed/auto-filled round")
     parser.add_argument("--view-selection-pmi", action=argparse.BooleanOptionalAction, default=False,
                         help="Correct view probabilities with the no-example prior before cumulative selection.")
     parser.add_argument("--view-pmi-prior-prompt-mode", choices=("false", "instruction_only"), default="false",
                         help="Use 'instruction_only' to omit the candidate list from the PMI prior prompt.")
     parser.add_argument("--use-hierarchical-views", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--view-selection-split", help="Defaults to the retrieval split.")
+    parser.add_argument("--view-selection-rounds", type=int, default=20)
+    parser.add_argument("--view-selection-seed", type=int, default=42)
+    parser.add_argument("--view-example-mode", choices=("auto", "fixed"), default="auto")
+    parser.add_argument("--view-texts-per-round", type=int, default=8)
+    parser.add_argument("--view-images-per-round", type=int, default=2)
     parser.add_argument("--view-example-max-tokens", default=16384, type=int)
     parser.add_argument("--retrieval-batch-size", default=1, type=int)
     parser.add_argument("--stop-after-stage2", action="store_true",
@@ -256,6 +287,18 @@ def arguments(argv=None):
                         help="Stage 3 score correction. Defaults to modify_single for caption generation with text candidates.")
     parser.add_argument("--rerank-num", default=20, type=int)
     parser.add_argument("--rerank-batch-size", default=1, type=int)
+    parser.add_argument("--rerank-prior-mode", choices=RERANK_PRIOR_MODES,
+                        default=PRIOR_MODE_TEXT_ONLY,
+                        help="text_only preserves the existing no-image prior; dataset_image_* "
+                             "uses independently sampled image or image-text examples")
+    parser.add_argument("--rerank-prior-example-mode", choices=("fixed", "auto"),
+                        default="fixed",
+                        help="fixed uses --rerank-prior-examples; auto fills the sampling-set "
+                             "token budget with one deterministic shuffle")
+    parser.add_argument("--rerank-prior-examples", type=int, default=2)
+    parser.add_argument("--rerank-prior-example-max-tokens", type=int, default=0)
+    parser.add_argument("--rerank-prior-seed", type=int, default=42)
+    parser.add_argument("--rerank-prior-cache-dir", type=Path)
     args = parser.parse_args(argv)
     singular_occurrences = sum(
         argument == "--stage2-scorer" or argument.startswith("--stage2-scorer=")
@@ -325,12 +368,28 @@ def arguments(argv=None):
         parser.error("--view-probability-mass-threshold must be in [0, 1].")
     if args.view_selection_mode == "all" and not args.use_hierarchical_views:
         parser.error("--view-selection-mode all requires --use-hierarchical-views.")
+    sampling_policy = (
+        args.view_selection_sampling_policy
+        or os.environ.get("VIEW_SELECTION_SAMPLING_POLICY")
+        or "legacy"
+    )
+    if sampling_policy not in VIEW_SELECTION_SAMPLING_POLICIES:
+        parser.error(
+            "VIEW_SELECTION_SAMPLING_POLICY must be one of "
+            + ", ".join(VIEW_SELECTION_SAMPLING_POLICIES)
+        )
+    if args.view_selection_mode == "all" and sampling_policy != "legacy":
+        parser.error("VIEW_SELECTION_SAMPLING_POLICY requires probability_mass view selection.")
+    args.view_selection_sampling_policy = sampling_policy
     if args.view_pmi_prior_prompt_mode == "instruction_only" and not args.view_selection_pmi:
         parser.error("--view-pmi-prior-prompt-mode instruction_only requires --view-selection-pmi.")
     if args.view_example_max_tokens < 0 or min(
         args.sparse_length, args.sparse_threads, args.retrieval_batch_size,
     ) < 1:
         parser.error("Batch sizes, sparse length and threads must be positive; token budget must be nonnegative.")
+    if min(args.view_selection_rounds, args.view_texts_per_round,
+           args.view_images_per_round) < 1:
+        parser.error("View-selection rounds and fixed per-modality counts must be positive.")
     if will_rerank and args.rerank_batch_size < 1:
         parser.error("--rerank-batch-size must be positive.")
     for name in (
@@ -376,14 +435,33 @@ def arguments(argv=None):
                 parser.error("--modify-type modify_single requires a caption-generation rerank template.")
             if not text_candidates:
                 parser.error("--modify-type modify_single requires image-to-text or image-text-to-text retrieval.")
+        args.rerank_type = "pointwise"
+        try:
+            validate_rerank_prior_options(
+                args.rerank_prior_mode,
+                args.modify_type,
+                args.rerank_template,
+                args.task_type,
+                args.query_type,
+                args.rerank_type,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+        if args.rerank_prior_examples < 1:
+            parser.error("--rerank-prior-examples must be positive.")
+        if args.rerank_prior_example_max_tokens < 0:
+            parser.error("--rerank-prior-example-max-tokens must be nonnegative.")
+        if args.rerank_prior_cache_dir is not None:
+            args.rerank_prior_cache_dir = args.rerank_prior_cache_dir.expanduser().resolve()
 
         args.ranker_dtype = args.dtype
         args.ranker_device_map = "none" if args.device == "cpu" else args.device
         args.ranker_llava_image_mode = args.llava_image_mode
         args.ranker_run = None
         args.rerank_reps_loc = "after_pad"
-        args.rerank_type = "pointwise"
-        args.use_rerank_prior_cache = False
+        args.use_rerank_prior_cache = (
+            args.rerank_prior_mode == PRIOR_MODE_DATASET_IMAGE_PRECOMPUTED
+        )
     return args
 
 
@@ -391,6 +469,23 @@ def corpus_modality(task_type, query_type):
     if task_type == "t2it":
         return "image_text"
     return "text" if query_type == "image" else "image"
+
+
+def last_cli_option_value(argv, option, default=None):
+    value = default
+    index = 0
+    prefix = f"{option}="
+    while index < len(argv):
+        argument = argv[index]
+        if argument == option:
+            if index + 1 < len(argv):
+                value = argv[index + 1]
+            index += 2
+            continue
+        if argument.startswith(prefix):
+            value = argument[len(prefix):]
+        index += 1
+    return value
 
 
 def batch_jobs(argv, env=None):
@@ -409,6 +504,12 @@ def batch_jobs(argv, env=None):
     if any(TASKS[dataset] == "ir" for dataset in datasets):
         default_ir = ir_directions if env.get("DATASETS") or env.get("MODEL_FAMILIES") else ir_directions[:1]
         ir_directions = configured_list(env, "QUERY_TYPE", "IR_QUERY_TYPES", default_ir, ir_directions)
+    rerank_prior_mode = last_cli_option_value(
+        shared_args,
+        "--rerank-prior-mode",
+        PRIOR_MODE_TEXT_ONLY,
+    )
+    image_prior_batch = rerank_prior_mode in DATASET_IMAGE_PRIOR_MODES
 
     project = Path.cwd()
     root = resolved_path(env.get("CHECKPOINT_ROOT") or "/root/gpufree-share/checkpoints", project, "CHECKPOINT_ROOT")
@@ -465,6 +566,8 @@ def batch_jobs(argv, env=None):
         for dataset in datasets:
             task = TASKS[dataset]
             query_types = ir_directions if task == "ir" else QUERY_TYPES[task]
+            if image_prior_batch and dataset == "flickr":
+                query_types = ("image",)
             for query_type in query_types:
                 job_argv = [action, "--dataset-name", dataset, "--query-type", query_type,
                             "--retrieval-model-name-or-path", str(model), *ranker_args, *shared_args]
@@ -998,7 +1101,7 @@ def select_views(args, model, processor, identity, *, prepare):
         return selection
 
     import adaptive_views as views
-    from adaptive_view_encoding import source_pools
+    from adaptive_view_encoding import selection_source_pools, source_pools
     from adaptive_view_probability_mass import ProbabilityMassStrategy
     import three_stage_retrieval_pipeline_adaptive_views as api
 
@@ -1006,6 +1109,11 @@ def select_views(args, model, processor, identity, *, prepare):
         view_probability_mass=True, view_probability_mass_threshold=args.view_probability_mass_threshold,
         view_selection_pmi=args.view_selection_pmi, view_pmi_prior_prompt_mode=args.view_pmi_prior_prompt_mode,
         view_selection_hierarchical=args.use_hierarchical_views, view_example_max_tokens=args.view_example_max_tokens,
+        view_selection_rounds=args.view_selection_rounds, view_selection_seed=args.view_selection_seed,
+        view_example_mode=args.view_example_mode,
+        view_texts_per_round=args.view_texts_per_round,
+        view_images_per_round=args.view_images_per_round,
+        view_selection_sampling_policy=args.view_selection_sampling_policy,
         adaptive_data_root=str(args.data_root),
     )
     strategy = ProbabilityMassStrategy(
@@ -1014,11 +1122,25 @@ def select_views(args, model, processor, identity, *, prepare):
     )
     split = args.view_selection_split or args.dataset_split
     mode = views.resolve_modality(options.view_selection_modality)
+    preloaded_source = None
+    source_fingerprint = None
+    if options.view_selection_sampling_policy != "legacy":
+        selection_args = SimpleNamespace(**{**vars(args), "dataset_split": split})
+        texts, images, mode, source_fingerprint = selection_source_pools(
+            selection_args,
+            api,
+            mode,
+            sampling_policy=options.view_selection_sampling_policy,
+        )
+        options.view_selection_modality = mode
+        options.view_selection_source_fingerprint = source_fingerprint
+        preloaded_source = (texts, images)
     sampling = views.selection_sampling(options, mode, model_config=model.config)
     key = views.selection_cache_key(
         identity, args.dataset_name, split, mode, sampling, args.data_root,
         pmi=options.view_selection_pmi, prior_prompt_mode=options.view_pmi_prior_prompt_mode,
         strategy=strategy.configuration, pool_mode=views.options_pool_mode(options),
+        source_fingerprint=source_fingerprint,
     )
     path = views.selection_cache_path(args.selection_cache_root, args.retrieval_model_name_or_path, args.dataset_name, key)
     if path.is_file():
@@ -1026,6 +1148,7 @@ def select_views(args, model, processor, identity, *, prepare):
             path, identity=identity, dataset=args.dataset_name, selection_modality=mode,
             view_selection_pmi=options.view_selection_pmi,
             view_pmi_prior_prompt_mode=options.view_pmi_prior_prompt_mode,
+            view_selection_sampling_policy=options.view_selection_sampling_policy,
             view_selection_hierarchical=args.use_hierarchical_views, view_probability_mass=True,
             view_probability_mass_threshold=args.view_probability_mass_threshold,
         )
@@ -1036,7 +1159,12 @@ def select_views(args, model, processor, identity, *, prepare):
         raise FileNotFoundError(
             f"Missing cumulative view selection {path}. Run encode, prepare or all with the same view-selection settings."
         )
-    texts, images = source_pools(SimpleNamespace(**{**vars(args), "dataset_split": split}), api, mode)
+    if preloaded_source is None:
+        texts, images = source_pools(
+            SimpleNamespace(**{**vars(args), "dataset_split": split}), api, mode,
+        )
+    else:
+        texts, images = preloaded_source
     selection = strategy.choose(
         model, processor, identity, args.dataset_name, split, texts, images, options,
         report_path=path.with_name("view_selection_diagnostics.json"),
@@ -1845,6 +1973,14 @@ def retrieve(args, distributed_context=None) -> dict[str, Any]:
         metadata.update(ranker=views.checkpoint_identity(args.ranker_model_name_or_path),
                         rerank_template=args.rerank_template, modify_type=args.modify_type, rerank_num=args.rerank_num,
                         rerank_batch_size=args.rerank_batch_size)
+        if args.rerank_prior_mode != "text_only":
+            metadata.update(
+                rerank_prior_mode=args.rerank_prior_mode,
+                rerank_prior_example_mode=args.rerank_prior_example_mode,
+                rerank_prior_examples=args.rerank_prior_examples,
+                rerank_prior_example_max_tokens=args.rerank_prior_example_max_tokens,
+                rerank_prior_seed=args.rerank_prior_seed,
+            )
 
     local_queries = _query_shard(queries, context)
     start = perf_counter()
@@ -2082,6 +2218,9 @@ def _run_ranker(
             ):
                 raise ValueError("Stage 3 returned a query or candidate outside the Stage 2 run")
             stages.append(("stage3", args.rerank_template, third))
+
+    if hasattr(args, "_rerank_prior_report"):
+        metadata["rerank_prior"] = args._rerank_prior_report
 
     if not context.is_main:
         return None

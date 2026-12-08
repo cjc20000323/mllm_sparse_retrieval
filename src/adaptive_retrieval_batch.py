@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 from dataclasses import dataclass
 import json
 import math
@@ -55,8 +56,12 @@ VALIDATION_INPUTS = ("VAL_PASSAGE_REPS", "VAL_SPARSE_INDEX", "VAL_VIEW_SELECTION
 
 def selection_options(env, controls):
     from adaptive_view_overlap import OverlapViewArguments
+    sampling_policy = views.requested_sampling_policy(
+        env.get("VIEW_SELECTION_SAMPLING_POLICY"),
+    )
     options = OverlapViewArguments(
         adaptive_views=True, view_selection_modality=controls.get("VIEW_SELECTION_MODALITY", "both"),
+        view_selection_sampling_policy=sampling_policy,
         view_probability_mass=boolean(controls["USE_VIEW_PROBABILITY_MASS"], "USE_VIEW_PROBABILITY_MASS"),
         view_probability_mass_threshold=float(controls["VIEW_PROBABILITY_MASS_THRESHOLD"]) if controls["USE_VIEW_PROBABILITY_MASS"] == "true" else 0.9,
         view_example_mode=controls["VIEW_EXAMPLE_MODE"], view_example_max_tokens=int(controls["VIEW_EXAMPLE_MAX_TOKENS"]),
@@ -263,6 +268,10 @@ def namespaces(settings, family, dataset, task, kind):
     data = SimpleNamespace(dataset_name=dataset, dataset_split=settings.split, prompt_type="prompt_5", cir_type="type",
                            sparse_manual=False, dense_output_dir=str(settings.roots["dense"]),
                            sparse_output_dir=str(settings.roots["sparse"]), llava_image_mode=c["RETRIEVAL_LLAVA_IMAGE_MODE"],
+                           per_device_batch_size=int(c["PER_DEVICE_BATCH_SIZE"]),
+                           random_view_seed=int(c["RANDOM_VIEW_SEED"]),
+                           qwen_min_pixels=int(c["QWEN_MIN_PIXELS"]),
+                           qwen_max_pixels=int(c["QWEN_MAX_PIXELS"]),
                            **{name.lower(): c[name] for name in ("REPS_LOC", "SPARSE_VALUE_TYPE", "SPARSE_LOWER_OR_UPPER", "TBPR_TYPE")},
                            **{name.lower(): int(c[name]) for name in ("SPARSE_LENGTH", "TEXT_SPARSE_LENGTH", "IMAGE_SPARSE_LENGTH",
                                                                      "NUM_EXPENDED_TOKENS")},
@@ -279,25 +288,53 @@ def namespaces(settings, family, dataset, task, kind):
     from lens_sparse import copy_options as lens_options
     lens_options(SimpleNamespace(**{k.lower(): c[k] for k in (*LENS_NAMES, "USE_STC_SPARSE")}), model,
         dtype=c.get("RETRIEVAL_DTYPE", c["DTYPE"]), root=settings.roots["sparse"] / "lens_heads", data=data)
-    return model, data, SimpleNamespace(task_type=task, encode_type=kind)
+    dtype = c.get("RETRIEVAL_DTYPE", c["DTYPE"])
+    return model, data, SimpleNamespace(
+        task_type=task,
+        encode_type=kind,
+        bf16=dtype == "bfloat16",
+        fp16=dtype == "float16",
+    )
 
 
-def selection_location(settings, model, data, training, identity):
+def selection_location(settings, model, data, training, identity, *, backend=None):
+    if backend is None:
+        import adaptive_view_encoding as backend
+    options = copy.deepcopy(settings.options)
+    policy = views.resolve_sampling_policy(
+        getattr(options, "view_selection_sampling_policy", None),
+    )
+    options.view_selection_sampling_policy = policy
+    mode = views.resolve_modality(options.view_selection_modality)
+    source_fingerprint = None
+    if policy != "legacy":
+        selection_args = backend.make_args(model, data, training, options)
+        selection_args.dataset_split = settings.selection_split
+        selection_args.data_root = str(settings.roots["data"])
+        _, _, mode, source_fingerprint = backend.selection_source_pools(
+            selection_args,
+            backend.pipeline_module(),
+            mode,
+            sampling_policy=policy,
+        )
+        options.view_selection_modality = mode
+        options.view_selection_source_fingerprint = source_fingerprint
     strategy = None
-    if probability_mass.enabled(settings.options):
-        strategy = probability_mass.ProbabilityMassStrategy(settings.options, model, data, training.task_type)
-    elif settings.options.view_overlap_selection:
+    if probability_mass.enabled(options):
+        strategy = probability_mass.ProbabilityMassStrategy(options, model, data, training.task_type)
+    elif options.view_overlap_selection:
         from adaptive_view_overlap import OverlapSelectionStrategy
-        strategy = OverlapSelectionStrategy(settings.options, model, data, training.task_type)
-    mode = settings.options.view_selection_modality
-    candidate_mode = views.options_pool_mode(settings.options)
-    example_policy = views.examples.configuration_for_path(settings.options, model.model_name_or_path)
+        strategy = OverlapSelectionStrategy(options, model, data, training.task_type)
+    candidate_mode = views.options_pool_mode(options)
+    example_policy = views.examples.configuration_for_path(options, model.model_name_or_path)
     key = views.selection_cache_key(identity, data.dataset_name, settings.selection_split, mode,
-                                    views.selection_sampling(settings.options, mode, example_configuration=example_policy), settings.roots["data"],
-                                    pmi=settings.options.view_selection_pmi, prior_prompt_mode=getattr(settings.options, "view_pmi_prior_prompt_mode", None),
+                                    views.selection_sampling(options, mode, example_configuration=example_policy), settings.roots["data"],
+                                    pmi=options.view_selection_pmi, prior_prompt_mode=getattr(options, "view_pmi_prior_prompt_mode", None),
                                     strategy=strategy.configuration if strategy else None,
-                                    shuffle=option_shuffle.for_options(settings.options,identity,data.dataset_name,views.view_pool(candidate_mode)),
-                                    pool_mode=candidate_mode, token_variants=getattr(settings.options, "view_selection_token_variants", False), prefix_tokens=getattr(settings.options, "view_selection_prefix_tokens", False))
+                                    shuffle=option_shuffle.for_options(options,identity,data.dataset_name,views.view_pool(candidate_mode)),
+                                    pool_mode=candidate_mode, token_variants=getattr(options, "view_selection_token_variants", False),
+                                    prefix_tokens=getattr(options, "view_selection_prefix_tokens", False),
+                                    source_fingerprint=source_fingerprint)
     return views.selection_cache_path(settings.roots["sparse"], model.model_name_or_path, data.dataset_name, key), key, strategy
 
 
@@ -305,10 +342,11 @@ class MissingInput(FileNotFoundError):
     """An absent experiment is skipped; a present but inconsistent one is an error."""
 
 
-def recover_selection_cache(settings, model, data, training, identity, expected_path, backend, resolver):
+def recover_selection_cache(settings, model, data, training, identity, expected_path, backend, resolver,
+                            *, selection_modality=None):
     """Recover only an experiment explicitly linked to the expected automatic cache key."""
     pmi = settings.options.view_selection_pmi
-    mode = settings.options.view_selection_modality
+    mode = settings.options.view_selection_modality if selection_modality is None else selection_modality
     overlap = settings.options.view_overlap_selection
     token_variants = settings.options.view_selection_token_variants
     prefix_tokens = getattr(settings.options, "view_selection_prefix_tokens", False)
@@ -459,16 +497,22 @@ def prepare_jobs(settings, *, identity_loader=None, backend=None, auto_modify=Fa
                         validate_checkpoint(str(ranker), "base")
                     ranker_checked = True
                 model_args, data, training = namespaces(settings, family, dataset, task, kind)
-                selection_path, cache_key, strategy = selection_location(settings, model_args, data, training, identity)
+                selection_path, cache_key, strategy = selection_location(
+                    settings, model_args, data, training, identity, backend=backend,
+                )
+                selection_mode = cache_key["selection_modality"]
+                sampling_policy = cache_key["sampling"].get("sampling_policy", "legacy")
                 try:
                     if not selection_path.exists():
                         if not settings.recover_missing_selection:
                             raise MissingInput(f"Missing selection cache: {selection_path}; match encoding model/data paths, precision and selection settings")
                         selection_path, selection = recover_selection_cache(settings, model_args, data, training, identity,
-                                                                            selection_path, backend, resolver)
+                                                                            selection_path, backend, resolver,
+                                                                            selection_modality=selection_mode)
                     else:
                         selection = views.load_selection(selection_path, identity=identity, dataset=dataset,
-                                                         selection_modality=settings.options.view_selection_modality,
+                                                         selection_modality=selection_mode,
+                                                         view_selection_sampling_policy=sampling_policy,
                                                          view_selection_pmi=settings.options.view_selection_pmi, view_pmi_prior_prompt_mode=getattr(settings.options, "view_pmi_prior_prompt_mode", None),
                                                          view_selection_hierarchical=settings.options.view_selection_hierarchical,
                                                          view_example_mode=settings.options.view_example_mode,
@@ -505,6 +549,8 @@ def prepare_jobs(settings, *, identity_loader=None, backend=None, auto_modify=Fa
                                  DATASET_SPLIT=settings.split, IR_QUERY_TYPE=query, DATA_ROOT=str(settings.roots["data"]),
                                  VIEW_SELECTION_FILE=str(selection_path), DENSE_CORPUS_DIR=str(dense),
                                  SPARSE_CORPUS_DIR=str(sparse), STAGE1_SPARSE_INDEX=str(index))
+                if sampling_policy != "legacy":
+                    variables["VIEW_SELECTION_SAMPLING_POLICY"] = sampling_policy
                 if stop_after_stage2:
                     variables = {k: v for k, v in variables.items() if not k.startswith(("RANKER_", "RERANK_"))}
                 if auto_modify:

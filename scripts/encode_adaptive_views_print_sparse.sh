@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/view_selection_sampling_policy.sh"
 set -e
 
 # 从项目根目录运行。text 编码文本候选（图检文）；image 编码图像候选（文检图）。

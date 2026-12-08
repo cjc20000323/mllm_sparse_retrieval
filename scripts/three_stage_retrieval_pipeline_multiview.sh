@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/view_selection_sampling_policy.sh"
 set -euo pipefail
 
 PROJECT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -36,6 +37,7 @@ fi
 DATASETS="${DATASETS-}"
 MODEL_FAMILIES="${MODEL_FAMILIES-}"
 # Flickr/COCO batch directions: image, text, or both (the default with either list above set).
+# Dataset-image prior modes always run Flickr image->text only; IR_QUERY_TYPES cannot re-enable text->image.
 IR_QUERY_TYPES="${IR_QUERY_TYPES-}"
 CHECKPOINT_ROOT="${CHECKPOINT_ROOT-}"
 # An empty CHECKPOINT_ROOT uses /root/gpufree-share/checkpoints in batch mode.
@@ -67,6 +69,15 @@ RERANK_TEMPLATE="${RERANK_TEMPLATE-}"     # empty: what_caption_generation
 MODIFY_TYPE="${MODIFY_TYPE-}"             # no / modify_single
 RERANK_NUM="${RERANK_NUM:-20}"
 RERANK_BATCH_SIZE="${RERANK_BATCH_SIZE:-1}"
+# text_only (overall default) / dataset_image_precomputed / dataset_image_online
+RERANK_PRIOR_MODE="${RERANK_PRIOR_MODE:-text_only}"
+# auto uses one deterministic shuffle and fills RERANK_PRIOR_EXAMPLE_MAX_TOKENS;
+# RERANK_PRIOR_EXAMPLES applies only to fixed mode.
+RERANK_PRIOR_EXAMPLE_MODE="${RERANK_PRIOR_EXAMPLE_MODE:-fixed}"
+RERANK_PRIOR_EXAMPLES="${RERANK_PRIOR_EXAMPLES:-2}"
+RERANK_PRIOR_EXAMPLE_MAX_TOKENS="${RERANK_PRIOR_EXAMPLE_MAX_TOKENS:-0}"
+RERANK_PRIOR_SEED="${RERANK_PRIOR_SEED:-42}"
+RERANK_PRIOR_CACHE_DIR="${RERANK_PRIOR_CACHE_DIR:-${PROJECT}/cache/rerank_prior}"
 
 ranker_family_directory() {
     case "${1,,}" in
@@ -116,6 +127,11 @@ VIEW_PROBABILITY_MASS_THRESHOLD="${VIEW_PROBABILITY_MASS_THRESHOLD:-0.95}"
 # probability_mass: retain the probability-ranked prefix; all: retain hierarchical A-J.
 VIEW_SELECTION_MODE="${VIEW_SELECTION_MODE:-probability_mass}"
 VIEW_SELECTION_MODE="${VIEW_SELECTION_MODE,,}"
+VIEW_SELECTION_ROUNDS="${VIEW_SELECTION_ROUNDS:-20}"
+VIEW_SELECTION_SEED="${VIEW_SELECTION_SEED:-42}"
+VIEW_EXAMPLE_MODE="${VIEW_EXAMPLE_MODE:-auto}"
+VIEW_TEXTS_PER_ROUND="${VIEW_TEXTS_PER_ROUND:-8}"
+VIEW_IMAGES_PER_ROUND="${VIEW_IMAGES_PER_ROUND:-2}"
 USE_VIEW_PMI="${USE_VIEW_PMI:-false}"
 USE_HIERARCHICAL_VIEWS="${USE_HIERARCHICAL_VIEWS:-true}"  # true: A-J; false: A-T
 case "${USE_HIERARCHICAL_VIEWS,,}" in
@@ -196,8 +212,17 @@ common_args=(
     --stage1-method "$STAGE1_METHOD" --stage1-depth "$STAGE1_DEPTH"
     "${stage2_args[@]}" --stage2-depth "$STAGE2_DEPTH"
     --view-selection-mode "$VIEW_SELECTION_MODE"
+    --view-selection-rounds "$VIEW_SELECTION_ROUNDS" --view-selection-seed "$VIEW_SELECTION_SEED"
+    --view-example-mode "$VIEW_EXAMPLE_MODE"
+    --view-texts-per-round "$VIEW_TEXTS_PER_ROUND" --view-images-per-round "$VIEW_IMAGES_PER_ROUND"
     --view-probability-mass-threshold "$VIEW_PROBABILITY_MASS_THRESHOLD" "$pool_flag"
     --view-example-max-tokens "${VIEW_EXAMPLE_MAX_TOKENS:-16384}"
+    --rerank-prior-mode "$RERANK_PRIOR_MODE"
+    --rerank-prior-example-mode "$RERANK_PRIOR_EXAMPLE_MODE"
+    --rerank-prior-examples "$RERANK_PRIOR_EXAMPLES"
+    --rerank-prior-example-max-tokens "$RERANK_PRIOR_EXAMPLE_MAX_TOKENS"
+    --rerank-prior-seed "$RERANK_PRIOR_SEED"
+    --rerank-prior-cache-dir "$RERANK_PRIOR_CACHE_DIR"
     --retrieval-batch-size "${RETRIEVAL_BATCH_SIZE:-1}" --device "${DEVICE:-cuda}"
     --llava-image-mode "$LLAVA_IMAGE_MODE"
     --sparse-length "${SPARSE_LENGTH:-30}" --sparse-threads "${SPARSE_THREADS:-16}"

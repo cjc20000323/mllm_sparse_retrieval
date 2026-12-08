@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/view_selection_sampling_policy.sh"
 # Ordinary LLaVA IR retrieve; edit this configuration or override it in the environment.
 set -euo pipefail
 # Single values override the lists; empty single values enable the configured matrix.

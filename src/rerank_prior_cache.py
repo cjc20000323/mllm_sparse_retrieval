@@ -1,7 +1,7 @@
 """Persistent, query-independent mean-NLL priors for caption reranking.
 
-Only CPU scalar scores are exchanged/stored. No prompts or scoring definitions
-are supplied here: the Reranker callback uses the existing text-only forward.
+Only CPU scalar scores are exchanged/stored. The reranker supplies either the
+legacy text-only callback or an independently sampled dataset-image callback.
 """
 from __future__ import annotations
 
@@ -21,6 +21,18 @@ from typing import Any
 # Increment when the definition of the text-only inputs or NLL changes.
 CACHE_VERSION = 1
 DEFAULT_CACHE_DIR = Path(__file__).resolve().parents[1] / "cache" / "rerank_prior"
+PRIOR_MODE_TEXT_ONLY = "text_only"
+PRIOR_MODE_DATASET_IMAGE_PRECOMPUTED = "dataset_image_precomputed"
+PRIOR_MODE_DATASET_IMAGE_ONLINE = "dataset_image_online"
+RERANK_PRIOR_MODES = (
+    PRIOR_MODE_TEXT_ONLY,
+    PRIOR_MODE_DATASET_IMAGE_PRECOMPUTED,
+    PRIOR_MODE_DATASET_IMAGE_ONLINE,
+)
+DATASET_IMAGE_PRIOR_MODES = RERANK_PRIOR_MODES[1:]
+DATASET_IMAGE_PRIOR_TEMPLATES = ("what_caption_generation", "caption_generation")
+DATASET_IMAGE_PRIOR_SCORING = "dataset_image_mean_target_nll_v1"
+DATASET_IMAGE_PAIR_PRIOR_SCORING = "dataset_image_pair_mean_target_nll_v1"
 
 
 def validate_prior_cache_options(enabled, modify_type, template, task_type, query_type,
@@ -33,6 +45,27 @@ def validate_prior_cache_options(enabled, modify_type, template, task_type, quer
         raise ValueError("Prior caching requires pointwise caption_generation reranking")
     if task_type != "it2t" and not (task_type == "ir" and query_type == "image"):
         raise ValueError("Prior caching supports only the existing image-to-text and image-text-to-text correction branches")
+
+
+def validate_rerank_prior_options(mode, modify_type, template, task_type, query_type,
+                                  rerank_type="pointwise"):
+    if mode not in RERANK_PRIOR_MODES:
+        raise ValueError(f"Unsupported rerank prior mode: {mode!r}")
+    if mode == PRIOR_MODE_TEXT_ONLY:
+        return
+    if template not in DATASET_IMAGE_PRIOR_TEMPLATES:
+        raise ValueError(
+            "Dataset-image reranking priors support only what_caption_generation "
+            "and caption_generation"
+        )
+    if modify_type != "modify_single" or rerank_type != "pointwise":
+        raise ValueError(
+            "Dataset-image reranking priors require pointwise modify_single reranking"
+        )
+    if task_type != "it2t" and not (task_type == "ir" and query_type == "image"):
+        raise ValueError(
+            "Dataset-image reranking priors support only image-to-text IR and it2t"
+        )
 
 
 def _json(value):
@@ -68,6 +101,33 @@ def _configuration(value):
     return value
 
 
+def _image_preprocessing_metadata(model, processor, image_mode):
+    """Describe inputs that can change dataset-image prior scores."""
+    image_processor = getattr(processor, "image_processor", None)
+    config = None
+    if callable(getattr(image_processor, "to_dict", None)):
+        config = _configuration(image_processor)
+    else:
+        source = image_processor if image_processor is not None else processor
+        values = {
+            name: getattr(source, name)
+            for name in (
+                "do_resize", "size", "crop_size", "resample", "do_center_crop",
+                "do_rescale", "rescale_factor", "do_normalize", "image_mean",
+                "image_std", "do_convert_rgb", "do_pad", "do_crop", "min_pixels",
+                "max_pixels", "patch_size", "temporal_patch_size", "merge_size",
+            )
+            if getattr(source, name, None) is not None
+        }
+        config = _configuration(values) if values else None
+    return {
+        "processor_class": type(image_processor).__qualname__ if image_processor is not None else None,
+        "image_mode": image_mode,
+        "image_processor": config,
+        "resolution": _configuration(getattr(model, "_llava_resolution_report", None)),
+    }
+
+
 def _checkpoint(path, revision=None):
     path = str(path or "")
     resolved = Path(path).expanduser()
@@ -91,7 +151,9 @@ def _checkpoint(path, revision=None):
 
 
 def prior_metadata(model, processor, model_args, training_args, data_args, *, dataset,
-                   query_type, template_name, prefix, candidates):
+                   query_type, template_name, prefix, candidates,
+                   prior_mode=PRIOR_MODE_TEXT_ONLY, example_manifest=None,
+                   example_sampling=None, image_mode=None):
     tokenizer = getattr(processor, "tokenizer", processor)
     backend = getattr(tokenizer, "backend_tokenizer", None)
     backend_state = json.loads(backend.to_str()) if backend is not None else None
@@ -112,7 +174,7 @@ def prior_metadata(model, processor, model_args, training_args, data_args, *, da
         tokenizer_state["vocab"] = tokenizer.get_vocab()
     config = getattr(model, "config", None)
     lora = bool(getattr(model_args, "lora", False))
-    return {
+    metadata = {
         "version": CACHE_VERSION,
         "scoring": "existing_text_only_mean_target_nll_v1",
         "model": _checkpoint(getattr(model_args, "model_name_or_path", ""),
@@ -139,6 +201,24 @@ def prior_metadata(model, processor, model_args, training_args, data_args, *, da
         "candidate_count": len(candidates),
         "candidates_sha256": fingerprint(candidates),
     }
+    if prior_mode != PRIOR_MODE_TEXT_ONLY:
+        if example_manifest is None or example_sampling is None:
+            raise ValueError(
+                "Dataset-image prior metadata requires its example manifest and sampling configuration"
+            )
+        metadata.update(
+            scoring=(DATASET_IMAGE_PAIR_PRIOR_SCORING
+                     if training_args.task_type == "it2t"
+                     else DATASET_IMAGE_PRIOR_SCORING),
+            prior_mode=prior_mode,
+            image_processing=_image_preprocessing_metadata(
+                model, processor, image_mode,
+            ),
+            example_manifest=example_manifest,
+            example_sampling=example_sampling,
+            example_count=len(example_manifest),
+        )
+    return metadata
 
 
 class PriorCacheCollectives:

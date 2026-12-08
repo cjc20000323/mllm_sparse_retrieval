@@ -133,12 +133,25 @@ def prepare_jobs(settings, *, identity_loader=None, backend=None):
                         kind = "text" if task == "ir" and query == "image" else "image" if task in {"ir", "tbpr"} else "corpus"
                         model, data, training = namespaces(settings, family, dataset, task, kind)
                         if selection_file:
-                            locked = views.load_selection(selection_file, identity=identity, dataset=dataset, view_pmi_prior_prompt_mode=getattr(settings.options, "view_pmi_prior_prompt_mode", None), view_selection_token_variants=getattr(settings.options, "view_selection_token_variants", False), view_selection_prefix_tokens=getattr(settings.options, "view_selection_prefix_tokens", False))
+                            locked = views.load_selection(
+                                selection_file,
+                                identity=identity,
+                                dataset=dataset,
+                                view_selection_sampling_policy=getattr(settings.options, "view_selection_sampling_policy", None),
+                                view_pmi_prior_prompt_mode=getattr(settings.options, "view_pmi_prior_prompt_mode", None),
+                                view_selection_token_variants=getattr(settings.options, "view_selection_token_variants", False),
+                                view_selection_prefix_tokens=getattr(settings.options, "view_selection_prefix_tokens", False),
+                            )
                         else:
-                            location, cache_key, strategy = selection_location(settings, model, data, training, identity)
+                            location, cache_key, strategy = selection_location(
+                                settings, model, data, training, identity, backend=backend,
+                            )
+                            selection_mode = cache_key["selection_modality"]
+                            sampling_policy = cache_key["sampling"].get("sampling_policy", "legacy")
                             if location.is_file():
                                 locked = views.load_selection(location, identity=identity, dataset=dataset,
-                                    selection_modality=settings.options.view_selection_modality,
+                                    selection_modality=selection_mode,
+                                    view_selection_sampling_policy=sampling_policy,
                                     view_selection_pmi=settings.options.view_selection_pmi, view_pmi_prior_prompt_mode=getattr(settings.options, "view_pmi_prior_prompt_mode", None),
                                     view_selection_hierarchical=settings.options.view_selection_hierarchical,
                                     view_example_mode=settings.options.view_example_mode,
@@ -151,7 +164,7 @@ def prepare_jobs(settings, *, identity_loader=None, backend=None):
                                     strategy.validate(locked)
                             else:
                                 location, locked = recover_selection_cache(settings, model, data, training, identity,
-                                    location, backend, resolver)
+                                    location, backend, resolver, selection_modality=selection_mode)
                             selection_file = str(location)
                         if views.is_overlap_selection(locked):
                             raise ValueError("Overlap artifacts are not supported")

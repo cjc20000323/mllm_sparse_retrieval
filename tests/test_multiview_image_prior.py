@@ -1,0 +1,953 @@
+from __future__ import annotations
+
+from importlib import import_module
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import torch
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+multiview = import_module("three_stage_retrieval_pipeline_multiview")
+adaptive = import_module("three_stage_retrieval_pipeline_adaptive_views")
+prior_cache = import_module("rerank_prior_cache")
+reranker_module = import_module("reranker")
+
+CONFIGURE_RERANK_PROCESSOR = "configure_rerank_processor"
+DATASET_EXAMPLES_FIT = "_dataset_image_prior_examples_fit"
+DATASET_REQUEST_TOKENS = "_dataset_image_prior_request_tokens"
+CAPTION_SCORES = "_caption_scores"
+SELECT_DATASET_EXAMPLES = "_select_dataset_image_prior_examples"
+DATASET_PRIOR_NLL = "_dataset_image_prior_nll"
+DATASET_PRIOR_REQUESTS = "_dataset_image_prior_requests"
+DATASET_PRIOR_SCORER = "_dataset_image_prior_scorer"
+BATCH_RERANK = "_batch_rerank"
+PREPARE_CAPTION_PRIOR_CACHE = "prepare_caption_prior_cache"
+PRIOR_METADATA = "prior_metadata"
+LOAD_OR_BUILD_PRIOR_CACHE = "load_or_build_prior_cache"
+QUERY_PROGRESS = "_stage3_query_progress"
+CANDIDATE_PROGRESS = "_stage3_candidate_progress"
+
+
+class IndependentPriorSampler:
+    def __init__(self):
+        self.calls = []
+        self.token_calls = []
+
+    def fit(self, examples, _candidate_text, _template, _task_type, _limit):
+        self.calls.append(len(examples))
+        return len(examples) <= 2
+
+    def tokens(self, examples, _candidate_text, _template, _task_type):
+        self.token_calls.append(len(examples))
+        return [35] * len(examples)
+
+
+class FakeProgress:
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+        self.updates = []
+        self.postfixes = []
+        self.closed = False
+
+    def update(self, count):
+        self.updates.append(count)
+
+    def set_postfix(self, *, refresh=True, **values):
+        del refresh
+        self.postfixes.append(values)
+
+    def close(self):
+        self.closed = True
+
+
+class FakeTokenizer:
+    @staticmethod
+    def encode(text, add_special_tokens=False):
+        del add_special_tokens
+        return list(text)
+
+
+class MultiviewPriorArgumentsTests(unittest.TestCase):
+    def base_argv(self, *extra):
+        return [
+            "search",
+            "--dataset-name", "flickr",
+            "--query-type", "image",
+            "--data-root", "data",
+            "--retrieval-model-name-or-path", "model",
+            "--ranker-model-name-or-path", "ranker",
+            *extra,
+        ]
+
+    def test_default_remains_text_only(self):
+        args = multiview.arguments(self.base_argv())
+        explicit_defaults = multiview.arguments(self.base_argv(
+            "--rerank-prior-mode", "text_only",
+            "--rerank-prior-example-mode", "fixed",
+            "--rerank-prior-examples", "2",
+            "--rerank-prior-example-max-tokens", "0",
+            "--rerank-prior-seed", "42",
+            "--rerank-prior-cache-dir", "cache/prior",
+        ))
+        self.assertEqual(args.rerank_prior_mode, "text_only")
+        self.assertFalse(args.use_rerank_prior_cache)
+        self.assertEqual(
+            multiview.multi_scorer_configuration(args),
+            multiview.multi_scorer_configuration(explicit_defaults),
+        )
+
+    def test_precomputed_and_online_image_prior_modes(self):
+        precomputed = multiview.arguments(self.base_argv(
+            "--rerank-prior-mode", "dataset_image_precomputed",
+            "--rerank-prior-example-mode", "auto",
+            "--rerank-prior-examples", "4",
+            "--rerank-prior-cache-dir", "cache/prior",
+        ))
+        self.assertTrue(precomputed.use_rerank_prior_cache)
+        self.assertEqual(precomputed.rerank_prior_example_mode, "auto")
+        self.assertEqual(precomputed.rerank_prior_examples, 4)
+        self.assertTrue(precomputed.rerank_prior_cache_dir.is_absolute())
+
+        online = multiview.arguments(self.base_argv(
+            "--rerank-prior-mode", "dataset_image_online",
+        ))
+        self.assertFalse(online.use_rerank_prior_cache)
+
+    def test_image_prior_accepts_it2t_and_caption_generation(self):
+        args = multiview.arguments([
+            "search",
+            "--dataset-name", "remuq",
+            "--query-type", "image",
+            "--data-root", "data",
+            "--retrieval-model-name-or-path", "model",
+            "--ranker-model-name-or-path", "ranker",
+            "--rerank-template", "caption_generation",
+            "--rerank-prior-mode", "dataset_image_online",
+        ])
+        self.assertEqual(args.rerank_template, "caption_generation")
+        self.assertEqual(args.modify_type, "modify_single")
+
+    def test_image_prior_examples_are_decoupled_from_view_selection_mode(self):
+        all_views = multiview.arguments(self.base_argv(
+            "--view-selection-mode", "all",
+            "--rerank-prior-mode", "dataset_image_precomputed",
+        ))
+        multiround = multiview.arguments(self.base_argv(
+            "--view-selection-sampling-policy", "corpus_multiround",
+            "--rerank-prior-mode", "dataset_image_online",
+        ))
+        self.assertEqual(all_views.view_selection_mode, "all")
+        self.assertEqual(
+            multiround.view_selection_sampling_policy,
+            "corpus_multiround",
+        )
+
+    def test_image_prior_rejects_unsupported_combinations(self):
+        cases = (
+            ["--dataset-name", "RSTPReid", "--query-type", "text"],
+            ["--dataset-name", "flickr", "--query-type", "text"],
+        )
+        for overrides in cases:
+            argv = [
+                "search",
+                "--data-root", "data",
+                "--retrieval-model-name-or-path", "model",
+                "--ranker-model-name-or-path", "ranker",
+                "--rerank-prior-mode", "dataset_image_precomputed",
+                *overrides,
+            ]
+            with self.subTest(overrides=overrides), self.assertRaises(SystemExit):
+                with patch("sys.stderr"):
+                    multiview.arguments(argv)
+        with self.assertRaises(SystemExit):
+            with patch("sys.stderr"):
+                multiview.arguments(self.base_argv(
+                    "--rerank-template", "detailed_caption_generation",
+                    "--rerank-prior-mode", "dataset_image_precomputed",
+                ))
+
+
+class MultiModelBatchDirectionTests(unittest.TestCase):
+    @staticmethod
+    def batch_environment(temporary, **overrides):
+        values = {
+            "DATASETS": "flickr",
+            "MODEL_FAMILIES": "llava_mistral llava_llama",
+            "CHECKPOINT_ROOT": temporary,
+        }
+        values.update(overrides)
+        return values
+
+    def test_image_prior_modes_run_only_flickr_image_to_text(self):
+        cases = {
+            "dataset_image_precomputed": [
+                "search",
+                "--data-root", "data",
+                "--rerank-prior-mode", "dataset_image_precomputed",
+            ],
+            "dataset_image_online": [
+                "search",
+                "--data-root", "data",
+                "--rerank-prior-mode=dataset_image_online",
+            ],
+        }
+        with TemporaryDirectory() as temporary:
+            for mode, argv in cases.items():
+                with self.subTest(mode=mode):
+                    jobs = multiview.batch_jobs(
+                        argv,
+                        self.batch_environment(
+                            temporary,
+                            IR_QUERY_TYPES="text",
+                        ),
+                    )
+                    self.assertEqual(
+                        [
+                            (family, args.dataset_name, args.query_type)
+                            for family, args, _ in jobs
+                        ],
+                        [
+                            ("llava_mistral", "flickr", "image"),
+                            ("llava_llama", "flickr", "image"),
+                        ],
+                    )
+
+    def test_image_prior_batch_preserves_other_dataset_directions(self):
+        with TemporaryDirectory() as temporary:
+            jobs = multiview.batch_jobs(
+                [
+                    "search",
+                    "--data-root", temporary,
+                    "--rerank-prior-mode", "dataset_image_precomputed",
+                ],
+                self.batch_environment(
+                    temporary,
+                    DATASETS="flickr llava",
+                ),
+            )
+        self.assertEqual(
+            [
+                (family, args.dataset_name, args.query_type)
+                for family, args, _ in jobs
+            ],
+            [
+                ("llava_mistral", "flickr", "image"),
+                ("llava_mistral", "llava", "image"),
+                ("llava_llama", "flickr", "image"),
+                ("llava_llama", "llava", "image"),
+            ],
+        )
+
+    def test_text_only_batch_keeps_both_flickr_directions(self):
+        with TemporaryDirectory() as temporary:
+            jobs = multiview.batch_jobs(
+                ["search", "--data-root", temporary],
+                self.batch_environment(temporary),
+            )
+        self.assertEqual(
+            [
+                (family, args.query_type)
+                for family, args, _ in jobs
+            ],
+            [
+                ("llava_mistral", "image"),
+                ("llava_mistral", "text"),
+                ("llava_llama", "image"),
+                ("llava_llama", "text"),
+            ],
+        )
+
+
+class IndependentPriorPoolTests(unittest.TestCase):
+    def test_ir_pool_uses_unique_images_only(self):
+        records = Mock(return_value=[
+            dict(id="a", image="/data/a.jpg", text="ignored"),
+            dict(id="b", image="/data/a.jpg", text="ignored"),
+            dict(id="c", image="/data/c.jpg", text="ignored"),
+        ])
+        with patch.dict(
+            sys.modules,
+            {"qwen_vl_pipeline": SimpleNamespace(dataset_records=records)},
+        ):
+            pool = adaptive._dataset_image_prior_example_pool(
+                SimpleNamespace(task_type="ir", query_type="image"),
+                object(),
+            )
+        self.assertEqual([row["id"] for row in pool], ["a", "c"])
+        self.assertTrue(all(row["text"] is None for row in pool))
+        records.assert_called_once()
+        self.assertEqual(records.call_args.args[1:], ("ir", "image"))
+
+    def test_it2t_pool_uses_query_image_text_pairs(self):
+        records = Mock(return_value=[
+            dict(id="q1", image={"bytes": b"one"}, text="first"),
+            dict(id="q2", image={"bytes": b"two"}, text="second"),
+        ])
+        with patch.dict(
+            sys.modules,
+            {"qwen_vl_pipeline": SimpleNamespace(dataset_records=records)},
+        ):
+            pool = adaptive._dataset_image_prior_example_pool(
+                SimpleNamespace(task_type="it2t", query_type="image"),
+                object(),
+            )
+        self.assertEqual(
+            [(row["id"], row["text"]) for row in pool],
+            [("q1", "first"), ("q2", "second")],
+        )
+        self.assertEqual(records.call_args.args[1:], ("it2t", "query"))
+
+
+class DatasetImagePriorScoringTests(unittest.TestCase):
+    def ranker(self):
+        reranker_class = getattr(reranker_module, "Reranker")
+        ranker = reranker_class.__new__(reranker_class)
+        ranker.model = SimpleNamespace(
+            config=SimpleNamespace(max_position_embeddings=128),
+        )
+        ranker.processor = SimpleNamespace(tokenizer=FakeTokenizer())
+        return ranker
+
+    def test_fixed_and_auto_sampling_are_deterministic(self):
+        ranker = self.ranker()
+        sampler = IndependentPriorSampler()
+        pool = [
+            dict(id=str(index), image=bytes([index]), text=f"pair {index}")
+            for index in range(6)
+        ]
+        select_examples = getattr(ranker, SELECT_DATASET_EXAMPLES)
+        with (
+            patch.object(ranker, DATASET_EXAMPLES_FIT, side_effect=sampler.fit),
+            patch.object(ranker, DATASET_REQUEST_TOKENS, side_effect=sampler.tokens),
+        ):
+            fixed, fixed_config = select_examples(
+                pool,
+                ["target"],
+                "Image <image>\n<sent>\n",
+                "it2t",
+                example_mode="fixed",
+                examples=2,
+                max_tokens=0,
+                seed=7,
+            )
+            auto, auto_config = select_examples(
+                pool,
+                ["target"],
+                "Image <image>\n<sent>\n",
+                "it2t",
+                example_mode="auto",
+                examples=5,
+                max_tokens=0,
+                seed=7,
+                progress_factory=None,
+            )
+        self.assertEqual(len(fixed), 2)
+        self.assertEqual(fixed_config["actual_count"], 2)
+        self.assertEqual(len(auto), 3)
+        self.assertEqual(auto_config["actual_count"], 3)
+        self.assertEqual(auto_config["token_budget_scope"], "sampling_set_total_tokens")
+        self.assertEqual(auto_config["selection_version"], "dataset_image_total_tokens_v2")
+        self.assertEqual(auto_config["probe_batch_size"], 1)
+        self.assertEqual(auto_config["selected_tokens"], 105)
+        self.assertEqual(auto_config["stop_reason"], "token_budget")
+        self.assertEqual([row["id"] for row in auto], [row["id"] for row in fixed[:2]] + [auto[2]["id"]])
+
+    def test_auto_token_count_excludes_padding_per_request(self):
+        ranker = self.ranker()
+        requests = [SimpleNamespace(text="first"), SimpleNamespace(text="second")]
+        ranker._dataset_image_prior_requests = Mock(return_value=requests)
+        ranker._batch_images = Mock(return_value=[[b"first"], [b"second"]])
+        ranker._processor_batch = Mock(return_value={
+            "input_ids": torch.zeros((2, 128), dtype=torch.long),
+            "attention_mask": torch.tensor(
+                [
+                    [1] * 100 + [0] * 28,
+                    [1] * 50 + [0] * 78,
+                ],
+                dtype=torch.long,
+            ),
+        })
+
+        tokens = getattr(ranker, DATASET_REQUEST_TOKENS)(
+            [SimpleNamespace(id="1"), SimpleNamespace(id="2")],
+            "candidate",
+            "Image <image>\n",
+            "ir",
+        )
+
+        self.assertEqual(tokens, [100, 50])
+        ranker._processor_batch.assert_called_once()
+        self.assertFalse(ranker._processor_batch.call_args.kwargs["truncation"])
+
+    def test_auto_reports_token_budget_exhaustion_for_first_request(self):
+        ranker = self.ranker()
+        select_examples = getattr(ranker, SELECT_DATASET_EXAMPLES)
+        pool = [dict(id="1", image=b"image", text=None)]
+        with patch.object(ranker, DATASET_REQUEST_TOKENS, return_value=[129]):
+            with self.assertRaisesRegex(
+                ValueError,
+                "id='1', tokens=129, input_limit=128",
+            ):
+                select_examples(
+                    pool,
+                    ["target"],
+                    "Image <image>\n",
+                    "ir",
+                    example_mode="auto",
+                    examples=1,
+                    max_tokens=0,
+                    seed=7,
+                    progress_factory=None,
+                )
+
+    def test_auto_reports_when_the_entire_pool_fits(self):
+        ranker = self.ranker()
+        select_examples = getattr(ranker, SELECT_DATASET_EXAMPLES)
+        pool = [
+            dict(id=str(index), image=bytes([index]), text=None)
+            for index in range(2)
+        ]
+        with patch.object(
+            ranker,
+            DATASET_REQUEST_TOKENS,
+            side_effect=lambda examples, *_args: [20] * len(examples),
+        ):
+            selected, sampling = select_examples(
+                pool,
+                ["target"],
+                "Image <image>\n",
+                "ir",
+                example_mode="auto",
+                examples=1,
+                max_tokens=0,
+                seed=7,
+                progress_factory=None,
+            )
+
+        self.assertEqual(len(selected), 2)
+        self.assertEqual(sampling["actual_count"], 2)
+        self.assertEqual(sampling["selected_tokens"], 40)
+        self.assertEqual(sampling["stop_reason"], "pool_exhausted")
+
+    def test_auto_progress_tracks_selected_tokens_and_examples(self):
+        ranker = self.ranker()
+        select_examples = getattr(ranker, SELECT_DATASET_EXAMPLES)
+        created_progress = {}
+
+        def progress_factory(**kwargs):
+            progress = FakeProgress(**kwargs)
+            created_progress["value"] = progress
+            return progress
+
+        pool = [
+            dict(id=str(index), image=bytes([index]), text=None)
+            for index in range(4)
+        ]
+        with patch.object(
+            ranker,
+            DATASET_REQUEST_TOKENS,
+            side_effect=lambda examples, *_args: [35] * len(examples),
+        ):
+            selected, sampling = select_examples(
+                pool,
+                ["target"],
+                "Image <image>\n",
+                "ir",
+                example_mode="auto",
+                examples=1,
+                max_tokens=0,
+                seed=7,
+                probe_batch_size=2,
+                progress_factory=progress_factory,
+            )
+
+        progress = created_progress["value"]
+        self.assertEqual(len(selected), 3)
+        self.assertEqual(progress.kwargs["total"], 128)
+        self.assertEqual(progress.kwargs["unit"], "token")
+        self.assertEqual(progress.updates, [35, 35, 35])
+        self.assertEqual(
+            progress.postfixes,
+            [
+                {"examples": 1, "pool": 4},
+                {"examples": 2, "pool": 4},
+                {"examples": 3, "pool": 4},
+            ],
+        )
+        self.assertTrue(progress.closed)
+        self.assertEqual(sampling["selected_tokens"], 105)
+
+    def test_auto_does_not_revalidate_every_candidate_text(self):
+        ranker = self.ranker()
+        select_examples = getattr(ranker, SELECT_DATASET_EXAMPLES)
+        pool = [
+            dict(id=str(index), image=bytes([index]), text=None)
+            for index in range(4)
+        ]
+        token_probe = Mock(side_effect=lambda examples, *_args: [35] * len(examples))
+        with patch.object(ranker, DATASET_REQUEST_TOKENS, token_probe):
+            select_examples(
+                pool,
+                ["short", "a much longer candidate", "medium candidate"],
+                "Image <image>\n",
+                "ir",
+                example_mode="auto",
+                examples=1,
+                max_tokens=0,
+                seed=7,
+                probe_batch_size=2,
+                progress_factory=None,
+            )
+
+        self.assertEqual(token_probe.call_count, 2)
+
+    def test_prior_nll_is_average_over_examples(self):
+        ranker = self.ranker()
+        examples = [
+            dict(id="1", image=b"one"),
+            dict(id="2", image=b"two"),
+        ]
+        score_batches = iter(([1.0, 3.0], [5.0, 7.0]))
+        with patch.object(
+            ranker,
+            CAPTION_SCORES,
+            side_effect=lambda requests, **_kwargs: next(score_batches),
+        ) as scores:
+            values = getattr(ranker, DATASET_PRIOR_NLL)(
+                [("a", "target-a"), ("b", "target-b")],
+                "Describe the image. ",
+                examples,
+                "ir",
+                batch_size=2,
+            )
+        self.assertEqual(values, [2.0, 6.0])
+        self.assertEqual(scores.call_count, 2)
+
+    def test_it2t_request_contains_paired_text_and_image(self):
+        ranker = self.ranker()
+        example = dict(id="q", image=b"image", text="sample sentence")
+        requests = getattr(ranker, DATASET_PRIOR_REQUESTS)(
+            "candidate",
+            "candidate target",
+            "Image <image>\n<sent>\nGenerate: ",
+            [example],
+            "it2t",
+        )
+        self.assertIn("sample sentence", requests[0].text)
+        self.assertIn("candidate target", requests[0].text)
+        self.assertEqual(requests[0].images, (b"image",))
+
+    def test_online_and_precomputed_prior_formulas_match(self):
+        ranker = self.ranker()
+        ranker.text_map = {"a": "target-a", "b": "target-b"}
+        examples = [
+            dict(id="1", image=b"one"),
+            dict(id="2", image=b"two"),
+        ]
+        batch_requests = [
+            reranker_module.RerankRequest("a", "query-target-a", (b"query",), "query-"),
+            reranker_module.RerankRequest("b", "query-target-b", (b"query",), "query-"),
+        ]
+        with patch.object(
+            ranker,
+            CAPTION_SCORES,
+            side_effect=lambda requests, **_kwargs: list(range(1, len(requests) + 1)),
+        ):
+            precomputed = getattr(ranker, DATASET_PRIOR_NLL)(
+                [("a", "target-a"), ("b", "target-b")],
+                "Describe the image. ",
+                examples,
+                "ir",
+                batch_size=2,
+            )
+            online = getattr(ranker, DATASET_PRIOR_SCORER)(
+                batch_requests,
+                "Describe the image. ",
+                examples,
+                "ir",
+                batch_size=2,
+            )
+        self.assertEqual(online, precomputed)
+
+    def test_modify_single_uses_cached_image_prior_nll(self):
+        ranker = self.ranker()
+        request = reranker_module.RerankRequest(
+            "candidate", "prefixcandidate text", (b"image",), "prefix",
+        )
+        ranker.text_map = {"candidate": "candidate text"}
+        ranker._caption_prior_texts = {"candidate": "candidate text"}
+        setattr(ranker, "_requests", Mock(return_value=[request]))
+        setattr(ranker, CAPTION_SCORES, Mock(return_value=[2.0]))
+        prior_scores = {prior_cache.candidate_key("candidate"): 1.5}
+        with (
+            patch.object(reranker_module, CONFIGURE_RERANK_PROCESSOR),
+            patch.object(reranker_module, QUERY_PROGRESS, side_effect=lambda items, _observer: items),
+            patch.object(reranker_module, CANDIDATE_PROGRESS, side_effect=lambda items: items),
+        ):
+            result = getattr(ranker, BATCH_RERANK)(
+                {"query": {"candidate": 1.0}},
+                "ir",
+                "prefix",
+                1,
+                "what_caption_generation",
+                SimpleNamespace(reps_loc="after_pad"),
+                rerank_num=1,
+                caption=True,
+                modify_type="modify_single",
+                prior_mode="dataset_image_precomputed",
+                prior_scores=prior_scores,
+            )
+        self.assertAlmostEqual(result["query"]["candidate"], -0.5)
+
+    def test_text_only_modify_single_branch_is_unchanged(self):
+        ranker = self.ranker()
+        request = reranker_module.RerankRequest(
+            "candidate", "prefixcandidate text", (b"image",), "prefix", "prefix",
+        )
+        setattr(ranker, "_requests", Mock(return_value=[request]))
+        setattr(
+            ranker,
+            CAPTION_SCORES,
+            Mock(side_effect=lambda _requests, text_only=False: [1.5] if text_only else [2.0]),
+        )
+        with (
+            patch.object(reranker_module, CONFIGURE_RERANK_PROCESSOR),
+            patch.object(reranker_module, QUERY_PROGRESS, side_effect=lambda items, _observer: items),
+            patch.object(reranker_module, CANDIDATE_PROGRESS, side_effect=lambda items: items),
+        ):
+            result = getattr(ranker, BATCH_RERANK)(
+                {"query": {"candidate": 1.0}},
+                "ir",
+                "prefix",
+                1,
+                "what_caption_generation",
+                SimpleNamespace(reps_loc="after_pad"),
+                rerank_num=1,
+                caption=True,
+                modify_type="modify_single",
+                prior_mode="text_only",
+            )
+        self.assertAlmostEqual(result["query"]["candidate"], -0.5)
+
+    def test_precomputed_and_online_preparation_share_example_set(self):
+        ranker = object.__new__(reranker_module.Reranker)
+        ranker.text_map = {"candidate": "candidate text"}
+        ranker.query_type = "image"
+        ranker.data_name = "remuq"
+        ranker.model = SimpleNamespace()
+        ranker.processor = SimpleNamespace()
+        selected = [dict(id="q", image=b"image", text="paired sentence")]
+        sampling = dict(mode="fixed", requested_count=1, actual_count=1, seed=42)
+        manifest = [dict(id="q", image={"kind": "bytes", "sha256": "a" * 64},
+                         text_sha256="b" * 64)]
+        setattr(ranker, "_caption_template", Mock(return_value="Image <image>\n<sent>\n"))
+        setattr(ranker, SELECT_DATASET_EXAMPLES, Mock(return_value=(selected, sampling)))
+        setattr(ranker, "_dataset_image_prior_manifest", Mock(return_value=manifest))
+        training = SimpleNamespace(task_type="it2t", fp16=False)
+        data = SimpleNamespace(reps_loc="after_pad", dataset_split="test")
+        model = SimpleNamespace(model_name_or_path="model")
+        with (
+            patch.object(reranker_module, CONFIGURE_RERANK_PROCESSOR),
+            patch.object(
+                reranker_module,
+                PRIOR_METADATA,
+                return_value={"scoring": "dataset_image_pair_mean_target_nll_v1"},
+            ),
+            patch.object(
+                reranker_module,
+                LOAD_OR_BUILD_PRIOR_CACHE,
+                return_value=({"candidate": 1.0}, {"cache_hit": False}),
+            ) as cache_builder,
+        ):
+            precomputed = getattr(ranker, PREPARE_CAPTION_PRIOR_CACHE)(
+                data, training, model,
+                SimpleNamespace(
+                    modify_type="modify_single",
+                    use_rerank_prior_cache=True,
+                    rerank_prior_cache_dir="cache",
+                    rerank_prior_mode="dataset_image_precomputed",
+                ),
+                rerank_prompt_type="what_caption_generation",
+                prior_mode="dataset_image_precomputed",
+                example_pool=selected,
+                example_mode="fixed",
+                examples=1,
+            )
+        self.assertEqual(precomputed["execution"], "precomputed")
+        self.assertTrue(cache_builder.called)
+        self.assertEqual(getattr(ranker, "_caption_prior_mode"), "dataset_image_precomputed")
+        self.assertEqual(getattr(ranker, "_caption_prior_examples"), selected)
+
+        setattr(ranker, SELECT_DATASET_EXAMPLES, Mock(return_value=(selected, sampling)))
+        with (
+            patch.object(reranker_module, CONFIGURE_RERANK_PROCESSOR),
+            patch.object(
+                reranker_module,
+                PRIOR_METADATA,
+                return_value={"scoring": "dataset_image_pair_mean_target_nll_v1"},
+            ),
+            patch.object(reranker_module, LOAD_OR_BUILD_PRIOR_CACHE) as unused_cache,
+        ):
+            online = getattr(ranker, PREPARE_CAPTION_PRIOR_CACHE)(
+                data, training, model,
+                SimpleNamespace(
+                    modify_type="modify_single",
+                    use_rerank_prior_cache=False,
+                    rerank_prior_cache_dir="cache",
+                    rerank_prior_mode="dataset_image_online",
+                ),
+                rerank_prompt_type="what_caption_generation",
+                prior_mode="dataset_image_online",
+                example_pool=selected,
+                example_mode="fixed",
+                examples=1,
+            )
+        self.assertEqual(online["execution"], "online")
+        unused_cache.assert_not_called()
+
+    def test_prior_metadata_keeps_legacy_text_only_shape(self):
+        model = SimpleNamespace(
+            config=SimpleNamespace(),
+            dtype="float16",
+            use_output_embedding_cluster=False,
+        )
+        tokenizer = SimpleNamespace(
+            backend_tokenizer=None,
+            get_vocab=lambda: {"a": 0},
+            bos_token_id=1,
+            eos_token_id=2,
+            pad_token_id=0,
+            padding_side="left",
+            truncation_side="right",
+            model_max_length=32,
+            chat_template=None,
+            init_kwargs={},
+        )
+        processor = SimpleNamespace(tokenizer=tokenizer)
+        model_args = SimpleNamespace(model_name_or_path="model", lora=False)
+        data_args = SimpleNamespace(dataset_split="test")
+        candidates = [("key", "candidate")]
+        legacy = prior_cache.prior_metadata(
+            model, processor, model_args,
+            SimpleNamespace(task_type="ir", fp16=False),
+            data_args,
+            dataset="flickr",
+            query_type="image",
+            template_name="what_caption_generation",
+            prefix="Image <image>\n",
+            candidates=candidates,
+        )
+        self.assertEqual(legacy["scoring"], "existing_text_only_mean_target_nll_v1")
+        self.assertNotIn("prior_mode", legacy)
+        self.assertNotIn("image_processing", legacy)
+        image_mode = prior_cache.prior_metadata(
+            model, processor, model_args,
+            SimpleNamespace(task_type="ir", fp16=False),
+            data_args,
+            dataset="flickr",
+            query_type="image",
+            template_name="what_caption_generation",
+            prefix="Image <image>\n",
+            candidates=candidates,
+            prior_mode="dataset_image_precomputed",
+            example_manifest=[{"id": "1"}],
+            example_sampling={"mode": "fixed"},
+            image_mode="anyres",
+        )
+        self.assertEqual(image_mode["scoring"], "dataset_image_mean_target_nll_v1")
+        self.assertEqual(image_mode["prior_mode"], "dataset_image_precomputed")
+        self.assertEqual(image_mode["example_count"], 1)
+        self.assertEqual(image_mode["image_processing"]["image_mode"], "anyres")
+        total_token_budget = prior_cache.prior_metadata(
+            model, processor, model_args,
+            SimpleNamespace(task_type="ir", fp16=False),
+            data_args,
+            dataset="flickr",
+            query_type="image",
+            template_name="what_caption_generation",
+            prefix="Image <image>\n",
+            candidates=candidates,
+            prior_mode="dataset_image_precomputed",
+            example_manifest=[{"id": "1"}],
+            example_sampling={
+                "mode": "auto",
+                "token_budget_scope": "sampling_set_total_tokens",
+                "selected_tokens": 96,
+            },
+            image_mode="anyres",
+        )
+        self.assertNotEqual(
+            prior_cache.fingerprint(image_mode),
+            prior_cache.fingerprint(total_token_budget),
+        )
+
+    def test_image_preprocessing_changes_dataset_image_cache_key(self):
+        tokenizer = SimpleNamespace(
+            backend_tokenizer=None,
+            get_vocab=lambda: {"a": 0},
+            bos_token_id=1,
+            eos_token_id=2,
+            pad_token_id=0,
+            padding_side="left",
+            truncation_side="right",
+            model_max_length=32,
+            chat_template=None,
+            init_kwargs={},
+        )
+        processor = SimpleNamespace(
+            tokenizer=tokenizer,
+            image_processor=SimpleNamespace(
+                to_dict=lambda: {
+                    "size": {"shortest_edge": 336},
+                    "min_pixels": 100,
+                    "max_pixels": 200,
+                },
+            ),
+        )
+        model = SimpleNamespace(
+            config=SimpleNamespace(),
+            dtype="float16",
+            use_output_embedding_cluster=False,
+        )
+        model_args = SimpleNamespace(model_name_or_path="model", lora=False)
+        data_args = SimpleNamespace(dataset_split="test")
+        common = dict(
+            model=model,
+            processor=processor,
+            model_args=model_args,
+            training_args=SimpleNamespace(task_type="ir", fp16=False),
+            data_args=data_args,
+            dataset="flickr",
+            query_type="image",
+            template_name="what_caption_generation",
+            prefix="Image <image>\n",
+            candidates=[("key", "candidate")],
+            prior_mode="dataset_image_precomputed",
+            example_manifest=[{"id": "1"}],
+            example_sampling={"mode": "fixed"},
+        )
+        anyres = prior_cache.prior_metadata(**common, image_mode="anyres")
+        base = prior_cache.prior_metadata(**common, image_mode="base")
+        self.assertNotEqual(
+            prior_cache.fingerprint(anyres),
+            prior_cache.fingerprint(base),
+        )
+        processor.image_processor = SimpleNamespace(
+            to_dict=lambda: {
+                "size": {"shortest_edge": 224},
+                "min_pixels": 100,
+                "max_pixels": 200,
+            },
+        )
+        resized = prior_cache.prior_metadata(**common, image_mode="anyres")
+        self.assertNotEqual(
+            prior_cache.fingerprint(anyres),
+            prior_cache.fingerprint(resized),
+        )
+        examples = [{"id": "1"}, {"id": "2"}]
+        forward = prior_cache.prior_metadata(
+            **{**common, "example_manifest": examples},
+            image_mode="anyres",
+        )
+        reversed_examples = prior_cache.prior_metadata(
+            **{**common, "example_manifest": list(reversed(examples))},
+            image_mode="anyres",
+        )
+        it2t = prior_cache.prior_metadata(
+            **{
+                **common,
+                "training_args": SimpleNamespace(task_type="it2t", fp16=False),
+                "example_manifest": examples,
+            },
+            image_mode="anyres",
+        )
+        self.assertNotEqual(
+            prior_cache.fingerprint(forward),
+            prior_cache.fingerprint(reversed_examples),
+        )
+        self.assertNotEqual(
+            prior_cache.fingerprint(forward),
+            prior_cache.fingerprint(it2t),
+        )
+
+
+class PriorValidationAndShellTests(unittest.TestCase):
+    def test_validation_rejects_wrong_template_and_task(self):
+        with self.assertRaises(ValueError):
+            prior_cache.validate_rerank_prior_options(
+                "dataset_image_online", "modify_single",
+                "detailed_caption_generation", "ir", "image",
+            )
+        with self.assertRaises(ValueError):
+            prior_cache.validate_rerank_prior_options(
+                "dataset_image_online", "modify_single",
+                "what_caption_generation", "tbpr", "text",
+            )
+
+    def test_shell_exposes_prior_controls(self):
+        script = (ROOT / "scripts" / "three_stage_retrieval_pipeline_multiview.sh").read_text(
+            encoding="utf-8",
+        )
+        for value in (
+            "RERANK_PRIOR_MODE",
+            "RERANK_PRIOR_EXAMPLE_MODE",
+            "RERANK_PRIOR_EXAMPLES",
+            "RERANK_PRIOR_EXAMPLE_MAX_TOKENS",
+            "RERANK_PRIOR_SEED",
+            "RERANK_PRIOR_CACHE_DIR",
+            "--rerank-prior-mode",
+            "--rerank-prior-example-mode",
+        ):
+            self.assertIn(value, script)
+
+    def test_image_prior_launcher_defaults_to_precomputed_mode(self):
+        script = (
+            ROOT / "scripts" / "three_stage_retrieval_pipeline_multiview_image_prior.sh"
+        ).read_text(encoding="utf-8")
+        for value in (
+            'PYTHON_BIN="${PYTHON_BIN:-/opt/conda/envs/mllm_retrieval/bin/python}"',
+            'DEEPSPEED_BIN="${DEEPSPEED_BIN:-/opt/conda/envs/mllm_retrieval/bin/deepspeed}"',
+            'DATASETS="${DATASETS:-flickr llava remuq}"',
+            'MODEL_FAMILY=llava_mistral',
+            'export STOP_AFTER_STAGE2=false',
+            'QUERY_TYPE="${QUERY_TYPE:-image}"',
+            'RERANK_TEMPLATE="${RERANK_TEMPLATE:-what_caption_generation}"',
+            'MODIFY_TYPE="${MODIFY_TYPE:-modify_single}"',
+            'RERANK_PRIOR_MODE="${RERANK_PRIOR_MODE:-dataset_image_precomputed}"',
+            'RERANK_PRIOR_EXAMPLE_MODE="${RERANK_PRIOR_EXAMPLE_MODE:-fixed}"',
+            'RERANK_PRIOR_EXAMPLES="${RERANK_PRIOR_EXAMPLES:-2}"',
+            'RERANK_PRIOR_EXAMPLE_MAX_TOKENS='
+            '"${RERANK_PRIOR_EXAMPLE_MAX_TOKENS:-0}"',
+            'RERANK_PRIOR_SEED="${RERANK_PRIOR_SEED:-42}"',
+            'command -v "$DEEPSPEED_BIN"',
+            'exec bash "$SCRIPT_DIR/three_stage_retrieval_pipeline_multiview.sh" "$@"',
+        ):
+            self.assertIn(value, script)
+
+    def test_image_prior_launcher_uses_all_views_mean_first(self):
+        script = (
+            ROOT / "scripts" / "three_stage_retrieval_pipeline_multiview_image_prior.sh"
+        ).read_text(encoding="utf-8")
+        for value in (
+            "export RETRIEVAL_ORDER=mean_first",
+            "export STAGE1_METHOD=dense",
+            "export STAGE2_SCORER=mean_views_with_whole",
+            "export STAGE2_SCORERS=",
+            "export VIEW_SELECTION_MODE=all",
+            "export USE_HIERARCHICAL_VIEWS=true",
+            "export VIEW_SELECTION_SAMPLING_POLICY=legacy",
+        ):
+            self.assertIn(value, script)
+
+
+if __name__ == "__main__":
+    unittest.main()
