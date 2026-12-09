@@ -1,5 +1,6 @@
 from contextlib import nullcontext
 import hashlib
+import math
 from pathlib import Path
 import random
 import time
@@ -12,7 +13,8 @@ from tqdm import tqdm
 
 from rerank_batching import (
     RerankRequest, configure_rerank_processor, indexed_batches, last_valid_logits,
-    mean_target_nll, move_batch, target_labels, validate_rerank_batch_size,
+    mean_target_nll, move_batch, target_labels, target_token_log_probabilities,
+    validate_rerank_batch_size,
 )
 from rerank_prior_cache import (
     DATASET_IMAGE_PRIOR_MODES, PRIOR_MODE_DATASET_IMAGE_PRECOMPUTED,
@@ -410,6 +412,27 @@ class Reranker:
         scores = mean_target_nll(output.logits, labels, inputs['attention_mask'])
         return scores.detach().cpu().tolist()
 
+    def _caption_token_log_probabilities(self, requests, *, text_only=False, truncation=None):
+        prefixes = [item.text_only_prefix if text_only else item.prefix for item in requests]
+        texts = [prefix + item.text[len(item.prefix):] for prefix, item in zip(prefixes, requests)]
+        groups = [] if text_only else self._batch_images(requests)
+        inputs = self._processor_batch(texts, groups, truncation=truncation)
+        prefix_inputs = self._processor_batch(prefixes, groups, truncation=truncation)
+        labels = target_labels(
+            inputs['input_ids'], inputs['attention_mask'],
+            prefix_inputs['input_ids'], prefix_inputs['attention_mask'],
+        )
+        del prefix_inputs
+        inputs = move_batch(inputs, self.model.device)
+        output = self.model(**inputs, use_cache=False, output_hidden_states=False, return_dict=True)
+        row_log_probs, row_target_ids = target_token_log_probabilities(
+            output.logits, labels, inputs['attention_mask'],
+        )
+        return (
+            [values.detach().cpu() for values in row_log_probs],
+            [values.detach().cpu() for values in row_target_ids],
+        )
+
     @staticmethod
     def _prior_image_identity(source):
         if isinstance(source, dict):
@@ -662,24 +685,46 @@ class Reranker:
                 candidate_id, candidate_text, template, examples, task_type,
             )
             expanded.extend((candidate_index, request) for request in requests)
-        totals: list[float] = [0.0] * len(candidates)
+        log_probabilities: list[list[torch.Tensor]] = [[] for _ in candidates]
+        expected_target_ids: list[torch.Tensor | None] = [None] * len(candidates)
         counts: list[int] = [0] * len(candidates)
         for start in range(0, len(expanded), batch_size):
             batch = expanded[start:start + batch_size]
-            values = self._caption_scores(
+            batch_log_probs, batch_target_ids = self._caption_token_log_probabilities(
                 [item for _, item in batch], truncation=False,
             )
-            if len(values) != len(batch):
+            if len(batch_log_probs) != len(batch) or len(batch_target_ids) != len(batch):
                 raise ValueError("Dataset-image prior scoring lost an example/candidate pair")
-            for (candidate_index, _), value in zip(batch, values):
-                score = float(value)
-                if not torch.isfinite(torch.tensor(score)):
-                    raise ValueError("Dataset-image prior produced a non-finite NLL")
-                totals[candidate_index] += score
+            for (candidate_index, request), values, target_ids in zip(
+                batch, batch_log_probs, batch_target_ids,
+            ):
+                expected = expected_target_ids[candidate_index]
+                if expected is None:
+                    expected_target_ids[candidate_index] = target_ids
+                elif not torch.equal(expected, target_ids):
+                    candidate_id = candidates[candidate_index][0]
+                    raise ValueError(
+                        "Dataset-image prior examples produced different target token IDs "
+                        f"for candidate {candidate_id!r}; per-token probability averaging "
+                        "requires one aligned candidate token sequence"
+                    )
+                log_probabilities[candidate_index].append(values)
                 counts[candidate_index] += 1
         if any(count != len(examples) for count in counts):
             raise ValueError("Dataset-image prior did not score every selected example")
-        return [total / count for total, count in zip(totals, counts)]
+        results = []
+        for candidate_id, per_example in zip(candidates, log_probabilities):
+            stacked = torch.stack(per_example, dim=0)
+            mean_token_nll = (
+                math.log(stacked.shape[0]) - torch.logsumexp(stacked, dim=0)
+            )
+            value = mean_token_nll.mean()
+            if not torch.isfinite(value):
+                raise ValueError(
+                    f"Dataset-image prior produced a non-finite NLL for {candidate_id!r}"
+                )
+            results.append(float(value.item()))
+        return results
 
     def _dataset_image_prior_scorer(self, batch_requests, template, examples, task_type, batch_size):
         candidates = []
@@ -722,15 +767,15 @@ class Reranker:
                             if prior_scores is None:
                                 if prior_scorer is None:
                                     raise ValueError('Dataset-image prior scorer was not prepared')
-                                baseline = prior_scorer(batch_requests)
+                                prior_nll = prior_scorer(batch_requests)
                             else:
-                                baseline = [
+                                prior_nll = [
                                     prior_scores[candidate_key(item.candidate_id)]
                                     for item in batch_requests
                                 ]
-                            if len(baseline) != len(batch_requests):
+                            if len(prior_nll) != len(batch_requests):
                                 raise ValueError(
-                                    'Dataset-image prior must return one score per candidate'
+                                    'Dataset-image prior must return one NLL per candidate'
                                 )
                             for item in batch_requests:
                                 target = item.text[len(item.prefix):]
@@ -740,8 +785,8 @@ class Reranker:
                                         'Cached dataset-image prior input differs from the current candidate text'
                                     )
                             values = [
-                                score + prior_score
-                                for score, prior_score in zip(values, baseline)
+                                score + candidate_prior_nll
+                                for score, candidate_prior_nll in zip(values, prior_nll)
                             ]
                         elif all(item.text_only_prefix is not None for item in batch_requests):
                             if prior_scores is None:

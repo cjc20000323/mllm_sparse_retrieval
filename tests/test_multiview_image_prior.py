@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 from importlib import import_module
+import math
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -25,10 +27,12 @@ CONFIGURE_RERANK_PROCESSOR = "configure_rerank_processor"
 DATASET_EXAMPLES_FIT = "_dataset_image_prior_examples_fit"
 DATASET_REQUEST_TOKENS = "_dataset_image_prior_request_tokens"
 CAPTION_SCORES = "_caption_scores"
+CAPTION_TOKEN_LOG_PROBS = "_caption_token_log_probabilities"
 SELECT_DATASET_EXAMPLES = "_select_dataset_image_prior_examples"
 DATASET_PRIOR_NLL = "_dataset_image_prior_nll"
 DATASET_PRIOR_REQUESTS = "_dataset_image_prior_requests"
 DATASET_PRIOR_SCORER = "_dataset_image_prior_scorer"
+TARGET_TOKEN_LOG_PROBABILITIES = "target_token_log_probabilities"
 BATCH_RERANK = "_batch_rerank"
 PREPARE_CAPTION_PRIOR_CACHE = "prepare_caption_prior_cache"
 PRIOR_METADATA = "prior_metadata"
@@ -510,18 +514,31 @@ class DatasetImagePriorScoringTests(unittest.TestCase):
 
         self.assertEqual(token_probe.call_count, 2)
 
-    def test_prior_nll_is_average_over_examples(self):
+    def test_image_prior_averages_probabilities_before_log_and_returns_nll(self):
         ranker = self.ranker()
         examples = [
             dict(id="1", image=b"one"),
             dict(id="2", image=b"two"),
         ]
-        score_batches = iter(([1.0, 3.0], [5.0, 7.0]))
+
+        def token_log_probs(requests, **_kwargs):
+            if requests[0].candidate_id == "a":
+                return (
+                    [torch.tensor([math.log(0.9), math.log(0.8)]),
+                     torch.tensor([math.log(0.1), math.log(0.6)])],
+                    [torch.tensor([11, 12]), torch.tensor([11, 12])],
+                )
+            return (
+                [torch.tensor([math.log(0.4), math.log(0.5)]),
+                 torch.tensor([math.log(0.2), math.log(0.5)])],
+                [torch.tensor([21, 22]), torch.tensor([21, 22])],
+            )
+
         with patch.object(
             ranker,
-            CAPTION_SCORES,
-            side_effect=lambda requests, **_kwargs: next(score_batches),
-        ) as scores:
+            CAPTION_TOKEN_LOG_PROBS,
+            side_effect=token_log_probs,
+        ) as log_probs:
             values = getattr(ranker, DATASET_PRIOR_NLL)(
                 [("a", "target-a"), ("b", "target-b")],
                 "Describe the image. ",
@@ -529,8 +546,80 @@ class DatasetImagePriorScoringTests(unittest.TestCase):
                 "ir",
                 batch_size=2,
             )
-        self.assertEqual(values, [2.0, 6.0])
-        self.assertEqual(scores.call_count, 2)
+        self.assertAlmostEqual(values[0], -(math.log(0.5) + math.log(0.7)) / 2)
+        self.assertAlmostEqual(values[1], -(math.log(0.3) + math.log(0.5)) / 2)
+        self.assertEqual(log_probs.call_count, 2)
+
+    def test_image_prior_rejects_misaligned_target_token_ids(self):
+        ranker = self.ranker()
+        examples = [dict(id="1", image=b"one"), dict(id="2", image=b"two")]
+        log_prob_batches = iter((
+            ([torch.tensor([math.log(0.5), math.log(0.5)])], [torch.tensor([11, 12])]),
+            ([torch.tensor([math.log(0.5), math.log(0.5)])], [torch.tensor([11, 13])]),
+        ))
+        with patch.object(
+            ranker,
+            CAPTION_TOKEN_LOG_PROBS,
+            side_effect=lambda requests, **_kwargs: next(log_prob_batches),
+        ):
+            with self.assertRaisesRegex(ValueError, "different target token IDs"):
+                getattr(ranker, DATASET_PRIOR_NLL)(
+                    [("a", "target-a")],
+                    "Describe the image. ",
+                    examples,
+                    "ir",
+                    batch_size=1,
+                )
+
+    def test_image_prior_is_stable_for_tiny_probabilities(self):
+        ranker = self.ranker()
+        examples = [dict(id="1", image=b"one"), dict(id="2", image=b"two")]
+        ids = [torch.tensor([11])]
+        log_prob_batches = iter((
+            ([torch.tensor([math.log(1e-20)])], ids),
+            ([torch.tensor([math.log(3e-20)])], ids),
+        ))
+        with patch.object(
+            ranker,
+            CAPTION_TOKEN_LOG_PROBS,
+            side_effect=lambda requests, **_kwargs: next(log_prob_batches),
+        ):
+            values = getattr(ranker, DATASET_PRIOR_NLL)(
+                [("a", "target-a")],
+                "Describe the image. ",
+                examples,
+                "ir",
+                batch_size=1,
+            )
+        self.assertTrue(math.isfinite(values[0]))
+        self.assertAlmostEqual(values[0], -math.log(2e-20), places=6)
+
+    def test_prior_cache_accepts_signed_log_likelihood(self):
+        entries = [{
+            "key": "candidate",
+            "text_sha256": hashlib.sha256(b"target-a").hexdigest(),
+            "mean_nll": -1.5,
+        }]
+        scores = prior_cache._validated_scores(entries, [("candidate", "target-a")])
+        self.assertEqual(scores, {"candidate": -1.5})
+
+    def test_target_token_log_probabilities_align_next_token_logits(self):
+        logits = torch.full((1, 4, 4), -10.0)
+        logits[0, 1] = torch.zeros(4)
+        logits[0, 2] = torch.tensor([0.0, 0.0, 0.0, 2.0])
+        labels = torch.tensor([[-100, -100, 2, 3]])
+        attention_mask = torch.ones((1, 4), dtype=torch.long)
+
+        log_probs, target_ids = getattr(reranker_module, TARGET_TOKEN_LOG_PROBABILITIES)(
+            logits, labels, attention_mask,
+        )
+
+        self.assertEqual(target_ids[0].tolist(), [2, 3])
+        expected = torch.tensor([
+            -math.log(4.0),
+            2.0 - math.log(3.0 + math.exp(2.0)),
+        ])
+        self.assertTrue(torch.allclose(log_probs[0], expected))
 
     def test_it2t_request_contains_paired_text_and_image(self):
         ranker = self.ranker()
@@ -559,8 +648,18 @@ class DatasetImagePriorScoringTests(unittest.TestCase):
         ]
         with patch.object(
             ranker,
-            CAPTION_SCORES,
-            side_effect=lambda requests, **_kwargs: list(range(1, len(requests) + 1)),
+            CAPTION_TOKEN_LOG_PROBS,
+            side_effect=lambda requests, **_kwargs: (
+                [
+                    torch.tensor([math.log(0.8), math.log(0.6)])
+                    for _ in requests
+                ],
+                [
+                    torch.tensor([100 if item.candidate_id == "a" else 200,
+                                  (100 if item.candidate_id == "a" else 200) + 1])
+                    for item in requests
+                ],
+            ),
         ):
             precomputed = getattr(ranker, DATASET_PRIOR_NLL)(
                 [("a", "target-a"), ("b", "target-b")],
@@ -578,7 +677,7 @@ class DatasetImagePriorScoringTests(unittest.TestCase):
             )
         self.assertEqual(online, precomputed)
 
-    def test_modify_single_uses_cached_image_prior_nll(self):
+    def test_modify_single_adds_cached_image_prior_nll(self):
         ranker = self.ranker()
         request = reranker_module.RerankRequest(
             "candidate", "prefixcandidate text", (b"image",), "prefix",
@@ -607,6 +706,46 @@ class DatasetImagePriorScoringTests(unittest.TestCase):
                 prior_scores=prior_scores,
             )
         self.assertAlmostEqual(result["query"]["candidate"], -0.5)
+
+    def test_image_prior_nll_penalizes_higher_example_likelihood(self):
+        ranker = self.ranker()
+        requests = [
+            reranker_module.RerankRequest(
+                candidate, f"prefix{candidate} text", (b"image",), "prefix",
+            )
+            for candidate in ("a", "b")
+        ]
+        ranker._caption_prior_texts = {
+            "a": "a text",
+            "b": "b text",
+        }
+        setattr(ranker, "_requests", Mock(return_value=requests))
+        setattr(ranker, CAPTION_SCORES, Mock(return_value=[2.0, 2.0]))
+        prior_scores = {
+            prior_cache.candidate_key("a"): 1.0,
+            prior_cache.candidate_key("b"): 2.0,
+        }
+        with (
+            patch.object(reranker_module, CONFIGURE_RERANK_PROCESSOR),
+            patch.object(reranker_module, QUERY_PROGRESS, side_effect=lambda items, _observer: items),
+            patch.object(reranker_module, CANDIDATE_PROGRESS, side_effect=lambda items: items),
+        ):
+            result = getattr(ranker, BATCH_RERANK)(
+                {"query": {"a": 1.0, "b": 1.0}},
+                "ir",
+                "prefix",
+                2,
+                "what_caption_generation",
+                SimpleNamespace(reps_loc="after_pad"),
+                rerank_num=2,
+                caption=True,
+                modify_type="modify_single",
+                prior_mode="dataset_image_precomputed",
+                prior_scores=prior_scores,
+            )
+        self.assertEqual(list(result["query"]), ["b", "a"])
+        self.assertAlmostEqual(result["query"]["b"], 0.0)
+        self.assertAlmostEqual(result["query"]["a"], -1.0)
 
     def test_text_only_modify_single_branch_is_unchanged(self):
         ranker = self.ranker()
@@ -660,7 +799,7 @@ class DatasetImagePriorScoringTests(unittest.TestCase):
             patch.object(
                 reranker_module,
                 PRIOR_METADATA,
-                return_value={"scoring": "dataset_image_pair_mean_target_nll_v1"},
+                return_value={"scoring": "dataset_image_pair_mean_token_probability_nll_v1"},
             ),
             patch.object(
                 reranker_module,
@@ -693,7 +832,7 @@ class DatasetImagePriorScoringTests(unittest.TestCase):
             patch.object(
                 reranker_module,
                 PRIOR_METADATA,
-                return_value={"scoring": "dataset_image_pair_mean_target_nll_v1"},
+                return_value={"scoring": "dataset_image_pair_mean_token_probability_nll_v1"},
             ),
             patch.object(reranker_module, LOAD_OR_BUILD_PRIOR_CACHE) as unused_cache,
         ):
@@ -763,7 +902,10 @@ class DatasetImagePriorScoringTests(unittest.TestCase):
             example_sampling={"mode": "fixed"},
             image_mode="anyres",
         )
-        self.assertEqual(image_mode["scoring"], "dataset_image_mean_target_nll_v1")
+        self.assertEqual(
+            image_mode["scoring"],
+            "dataset_image_mean_token_probability_nll_v1",
+        )
         self.assertEqual(image_mode["prior_mode"], "dataset_image_precomputed")
         self.assertEqual(image_mode["example_count"], 1)
         self.assertEqual(image_mode["image_processing"]["image_mode"], "anyres")

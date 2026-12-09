@@ -102,6 +102,33 @@ def mean_target_nll(
     return totals.scatter_add_(0, rows, losses) / counts
 
 
+def target_token_log_probabilities(
+    logits: torch.Tensor, labels: torch.Tensor, attention_mask: torch.Tensor,
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """Return each row's target token IDs and their model log-probabilities."""
+    if logits.ndim != 3 or logits.shape[:2] != labels.shape or labels.shape != attention_mask.shape:
+        raise ValueError("Logits, target labels and attention_mask must describe the same sequences")
+    labels = labels.to(logits.device)
+    mask = attention_mask.to(device=logits.device, dtype=torch.bool)
+    valid = (labels[:, 1:] != -100) & mask[:, 1:] & mask[:, :-1]
+    rows, columns = valid.nonzero(as_tuple=True)
+    counts = torch.bincount(rows, minlength=logits.shape[0])
+    if (counts == 0).any():
+        raise ValueError("Every caption must contain at least one valid predicted target token")
+    target_ids = labels[rows, columns + 1]
+    target_logits = logits[rows, columns].float()
+    target_log_probs = F.log_softmax(target_logits, dim=-1).gather(
+        1, target_ids.unsqueeze(1),
+    ).squeeze(1)
+    token_log_probs = []
+    token_ids = []
+    for row in range(logits.shape[0]):
+        selected = rows == row
+        token_log_probs.append(target_log_probs[selected])
+        token_ids.append(target_ids[selected])
+    return token_log_probs, token_ids
+
+
 def configure_rerank_processor(model: Any, processor: Any, reps_loc: str) -> None:
     tokenizer = getattr(processor, "tokenizer", processor)
     tokenizer.padding_side = "left" if reps_loc == "after_pad" else "right"

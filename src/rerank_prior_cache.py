@@ -1,7 +1,8 @@
-"""Persistent, query-independent mean-NLL priors for caption reranking.
+"""Persistent, query-independent correction scores for caption reranking.
 
 Only CPU scalar scores are exchanged/stored. The reranker supplies either the
-legacy text-only callback or an independently sampled dataset-image callback.
+legacy text-only NLL callback or an independently sampled dataset-image
+token-probability NLL callback.
 """
 from __future__ import annotations
 
@@ -31,8 +32,8 @@ RERANK_PRIOR_MODES = (
 )
 DATASET_IMAGE_PRIOR_MODES = RERANK_PRIOR_MODES[1:]
 DATASET_IMAGE_PRIOR_TEMPLATES = ("what_caption_generation", "caption_generation")
-DATASET_IMAGE_PRIOR_SCORING = "dataset_image_mean_target_nll_v1"
-DATASET_IMAGE_PAIR_PRIOR_SCORING = "dataset_image_pair_mean_target_nll_v1"
+DATASET_IMAGE_PRIOR_SCORING = "dataset_image_mean_token_probability_nll_v1"
+DATASET_IMAGE_PAIR_PRIOR_SCORING = "dataset_image_pair_mean_token_probability_nll_v1"
 
 
 def validate_prior_cache_options(enabled, modify_type, template, task_type, query_type,
@@ -256,8 +257,8 @@ def _validated_scores(entries, candidates):
         key, score = entry["key"], entry["mean_nll"]
         if key in scores or key not in expected or entry["text_sha256"] != expected[key]:
             raise ValueError("Prior cache candidate IDs/texts do not match the current corpus")
-        if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score) or score < 0:
-            raise ValueError("Prior cache contains an invalid mean NLL")
+        if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score):
+            raise ValueError("Prior cache contains an invalid correction score")
         scores[key] = float(score)
     return scores
 
