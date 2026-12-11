@@ -627,11 +627,13 @@ def pmi_configuration(shuffle=None, *, pool_mode=None, token_variants=False, pri
     return result
 
 
-def selection_cache_key(identity, dataset, source_split, mode, sampling, data_root, *, pmi=False, strategy=None, shuffle=None, pool_mode=None, token_variants=False, prior_prompt_mode=None, prefix_tokens=False, source_fingerprint=None):
+def selection_cache_key(identity, dataset, source_split, mode, sampling, data_root, *, pmi=False, strategy=None, shuffle=None, pool_mode=None, token_variants=False, prior_prompt_mode=None, prefix_tokens=False, source_fingerprint=None, retrieval_query_type=None):
     """Scorer-aware encoding cache key, shared with read-only retrieval lookup."""
     key = dict(model=identity, dataset=dataset, split=source_split,
                pool=view_pool(pool_mode), selection_modality=mode, sampling=sampling,
                 data_root=str(Path(data_root).resolve()))
+    if retrieval_query_type is not None:
+        key["retrieval_query_type"] = retrieval_query_type
     if source_fingerprint is not None:
         key["source_corpus_fingerprint"] = source_fingerprint
     if resolve_token_variants(token_variants):

@@ -19,6 +19,13 @@ source "$SCRIPT_DIR/view_selection_sampling_policy.sh"
 # Example override:
 # DATASETS="flickr llava remuq" MODEL_FAMILIES="qwen25" \
 #   bash scripts/three_stage_retrieval_pipeline_multiview_image_prior.sh
+#
+# Open-domain prior examples:
+# RERANK_PRIOR_SOURCE=laion RERANK_PRIOR_SOURCE_LIMIT=1000 DATASETS=flickr \
+#   bash scripts/three_stage_retrieval_pipeline_multiview_image_prior.sh
+# RERANK_PRIOR_SOURCE=infoseek RERANK_PRIOR_SOURCE_LIMIT=1000 DATASETS=remuq \
+#   bash scripts/three_stage_retrieval_pipeline_multiview_image_prior.sh
+# RERANK_PRIOR_SOURCE=auto fills per-dataset defaults for a mixed batch.
 export PYTHON_BIN="${PYTHON_BIN:-/opt/conda/envs/mllm_retrieval/bin/python}"
 export DEEPSPEED_BIN="${DEEPSPEED_BIN:-/opt/conda/envs/mllm_retrieval/bin/deepspeed}"
 export DATASETS="${DATASETS:-flickr llava remuq}"
@@ -33,6 +40,11 @@ export RERANK_PRIOR_EXAMPLE_MODE="${RERANK_PRIOR_EXAMPLE_MODE:-fixed}"
 export RERANK_PRIOR_EXAMPLES="${RERANK_PRIOR_EXAMPLES:-2}"
 export RERANK_PRIOR_EXAMPLE_MAX_TOKENS="${RERANK_PRIOR_EXAMPLE_MAX_TOKENS:-0}"
 export RERANK_PRIOR_SEED="${RERANK_PRIOR_SEED:-42}"
+# auto uses /root/gpufree-share/data/Unified-ImageText-2000 for Flickr/COCO
+# and /root/gpufree-share/data/InfoSeek_MBEIR_test_1000 for ReMUQ/LLaVA.
+export RERANK_PRIOR_SOURCE="${RERANK_PRIOR_SOURCE:-auto}"
+export RERANK_PRIOR_SOURCE_ROOT="${RERANK_PRIOR_SOURCE_ROOT-}"
+export RERANK_PRIOR_SOURCE_LIMIT="${RERANK_PRIOR_SOURCE_LIMIT:-1000}"
 
 if [[ "$PYTHON_BIN" == */* ]]; then
     [[ -x "$PYTHON_BIN" ]] || { echo "Python executable not found: $PYTHON_BIN" >&2; exit 2; }

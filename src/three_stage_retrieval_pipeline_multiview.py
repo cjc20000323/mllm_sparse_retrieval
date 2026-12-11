@@ -27,6 +27,13 @@ from rerank_prior_cache import (
     RERANK_PRIOR_MODES,
     validate_rerank_prior_options,
 )
+from rerank_prior_sources import (
+    PRIOR_SOURCE_CHOICES,
+    PRIOR_SOURCE_EVALUATION,
+    default_prior_source_root,
+    resolve_prior_source,
+    source_path_label,
+)
 from view_position_mode import (
     DEFAULT_VIEW_POSITION_MODE,
     TARGET_LLAVA_FAMILIES,
@@ -165,6 +172,10 @@ def multi_scorer_configuration(args, *, include_rankers=True) -> dict[str, Any]:
             "rerank_prior_example_max_tokens",
             "rerank_prior_seed",
             "rerank_prior_cache_dir",
+            "rerank_prior_source",
+            "rerank_prior_source_requested",
+            "rerank_prior_source_root",
+            "rerank_prior_source_limit",
         })
     arguments_config = {
         name: json_configuration_value(value)
@@ -181,14 +192,57 @@ def multi_scorer_configuration(args, *, include_rankers=True) -> dict[str, Any]:
     return result
 
 
+def prior_source_path_component(args) -> str | None:
+    if (
+        getattr(args, "rerank_prior_mode", PRIOR_MODE_TEXT_ONLY)
+        == PRIOR_MODE_TEXT_ONLY
+        or getattr(args, "rerank_prior_source", PRIOR_SOURCE_EVALUATION)
+        == PRIOR_SOURCE_EVALUATION
+    ):
+        return None
+    root = getattr(args, "rerank_prior_source_root", None)
+    if root is None:
+        return None
+    return source_path_label(
+        args.rerank_prior_source,
+        root,
+        args.rerank_prior_source_limit,
+    )
+
+
+def write_prior_source_manifest(
+    output_dir: Path,
+    prior_report: dict[str, Any],
+    source_report: dict[str, Any],
+    source_records: list[dict[str, Any]] | None,
+) -> Path:
+    from adaptive_views import atomic_json
+
+    manifest_path = output_dir / "prior_source_manifest.json"
+    atomic_json(
+        manifest_path,
+        {
+            "schema_version": 1,
+            "source": source_report,
+            "example_sampling": prior_report.get("example_sampling"),
+            "selected_examples": prior_report.get("example_manifest"),
+            "source_records": source_records,
+        },
+    )
+    return manifest_path
+
+
 def multi_scorer_output_path(args, *, include_rankers=True) -> Path:
     from adaptive_views import digest
 
     configuration = multi_scorer_configuration(args, include_rankers=include_rankers)
-    return (
+    path = (
         args.output_root / args.dataset_name / args.dataset_split
-        / f"multi-{digest(configuration)[:16]}"
     )
+    source_component = prior_source_path_component(args)
+    if source_component:
+        path /= source_component
+    return path / f"multi-{digest(configuration)[:16]}"
 
 
 def arguments(argv=None):
@@ -299,6 +353,29 @@ def arguments(argv=None):
     parser.add_argument("--rerank-prior-example-max-tokens", type=int, default=0)
     parser.add_argument("--rerank-prior-seed", type=int, default=42)
     parser.add_argument("--rerank-prior-cache-dir", type=Path)
+    parser.add_argument(
+        "--rerank-prior-source",
+        choices=PRIOR_SOURCE_CHOICES,
+        default=PRIOR_SOURCE_EVALUATION,
+        help=(
+            "evaluation uses the target dataset; auto uses Unified for "
+            "Flickr/COCO and InfoSeek for ReMUQ/LLaVA"
+        ),
+    )
+    parser.add_argument(
+        "--rerank-prior-source-root",
+        type=Path,
+        help=(
+            "uploaded open-domain dataset directory; defaults to "
+            "<data-root>/data/<canonical dataset folder>"
+        ),
+    )
+    parser.add_argument(
+        "--rerank-prior-source-limit",
+        type=int,
+        default=1000,
+        help="number of open-domain records sampled and used in every prior",
+    )
     args = parser.parse_args(argv)
     singular_occurrences = sum(
         argument == "--stage2-scorer" or argument.startswith("--stage2-scorer=")
@@ -447,6 +524,46 @@ def arguments(argv=None):
             )
         except ValueError as exc:
             parser.error(str(exc))
+        args.rerank_prior_source_requested = args.rerank_prior_source
+        if (
+            args.rerank_prior_mode == PRIOR_MODE_TEXT_ONLY
+            and args.rerank_prior_source != PRIOR_SOURCE_EVALUATION
+        ):
+            parser.error(
+                "--rerank-prior-source requires a dataset_image_* prior mode"
+            )
+        if args.rerank_prior_mode != PRIOR_MODE_TEXT_ONLY:
+            try:
+                args.rerank_prior_source = resolve_prior_source(
+                    args.rerank_prior_source,
+                    task_type=args.task_type,
+                    query_type=args.query_type,
+                )
+            except ValueError as exc:
+                parser.error(str(exc))
+            if args.rerank_prior_source_limit < 1:
+                parser.error("--rerank-prior-source-limit must be positive.")
+            if args.rerank_prior_source != PRIOR_SOURCE_EVALUATION:
+                if args.rerank_prior_source_root is None:
+                    args.rerank_prior_source_root = (
+                        default_prior_source_root(
+                            args.rerank_prior_source,
+                            args.data_root,
+                        )
+                    )
+                else:
+                    args.rerank_prior_source_root = (
+                        args.rerank_prior_source_root.expanduser().resolve()
+                    )
+                if not args.rerank_prior_source_root.exists():
+                    parser.error(
+                        "Rerank prior source root does not exist: "
+                        f"{args.rerank_prior_source_root}"
+                    )
+                args.rerank_prior_example_mode = "fixed"
+                args.rerank_prior_examples = args.rerank_prior_source_limit
+            else:
+                args.rerank_prior_source_root = None
         if args.rerank_prior_examples < 1:
             parser.error("--rerank-prior-examples must be positive.")
         if args.rerank_prior_example_max_tokens < 0:
@@ -1135,12 +1252,16 @@ def select_views(args, model, processor, identity, *, prepare):
         options.view_selection_modality = mode
         options.view_selection_source_fingerprint = source_fingerprint
         preloaded_source = (texts, images)
+    options.retrieval_query_type = (
+        args.query_type if args.task_type == "ir" else None
+    )
     sampling = views.selection_sampling(options, mode, model_config=model.config)
     key = views.selection_cache_key(
         identity, args.dataset_name, split, mode, sampling, args.data_root,
         pmi=options.view_selection_pmi, prior_prompt_mode=options.view_pmi_prior_prompt_mode,
         strategy=strategy.configuration, pool_mode=views.options_pool_mode(options),
         source_fingerprint=source_fingerprint,
+        retrieval_query_type=options.retrieval_query_type,
     )
     path = views.selection_cache_path(args.selection_cache_root, args.retrieval_model_name_or_path, args.dataset_name, key)
     if path.is_file():
@@ -1980,6 +2101,14 @@ def retrieve(args, distributed_context=None) -> dict[str, Any]:
                 rerank_prior_examples=args.rerank_prior_examples,
                 rerank_prior_example_max_tokens=args.rerank_prior_example_max_tokens,
                 rerank_prior_seed=args.rerank_prior_seed,
+                rerank_prior_source=args.rerank_prior_source,
+                rerank_prior_source_requested=args.rerank_prior_source_requested,
+                rerank_prior_source_root=(
+                    None
+                    if args.rerank_prior_source_root is None
+                    else str(args.rerank_prior_source_root)
+                ),
+                rerank_prior_source_limit=args.rerank_prior_source_limit,
             )
 
     local_queries = _query_shard(queries, context)
@@ -2091,11 +2220,12 @@ def _write_multiscorer_recall(output: Path, reports, k_values, *, include_ranker
 def _result_output_dir(args, result, output_parent, *, multi_scorers, multi_rankers):
     from adaptive_views import digest
 
+    base = args.output_root / args.dataset_name / args.dataset_split
+    source_component = prior_source_path_component(args)
+    if source_component:
+        base /= source_component
     if not multi_scorers and not multi_rankers:
-        return (
-            args.output_root / args.dataset_name / args.dataset_split
-            / digest(result["metadata"])[:16]
-        )
+        return base / digest(result["metadata"])[:16]
     if output_parent is None:
         raise ValueError("Multi-run output requires a parent directory")
     result_dir = output_parent
@@ -2220,7 +2350,23 @@ def _run_ranker(
             stages.append(("stage3", args.rerank_template, third))
 
     if hasattr(args, "_rerank_prior_report"):
-        metadata["rerank_prior"] = args._rerank_prior_report
+        prior_report = args._rerank_prior_report
+        source_report = getattr(
+            args, "_rerank_prior_source_report", None
+        )
+        source_records = getattr(
+            args, "_rerank_prior_source_records", None
+        )
+        if prior_report is not None and source_report is not None:
+            manifest_path = write_prior_source_manifest(
+                output_dir,
+                prior_report,
+                source_report,
+                source_records,
+            )
+            prior_report["source_manifest_file"] = str(manifest_path)
+            source_report["manifest_file"] = str(manifest_path)
+        metadata["rerank_prior"] = prior_report
 
     if not context.is_main:
         return None

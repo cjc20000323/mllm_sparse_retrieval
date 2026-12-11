@@ -728,14 +728,22 @@ def selection_source_pools(args, api, selection_modality="both", *, sampling_pol
     dataset = api.build_dataset(args)
     text_records, image_records = [], []
     if args.task_type == "ir":
-        # IR intentionally uses both pools from the complete split. This is the
-        # approved exception to query-side exclusion: the image and caption
-        # collections are treated as corpus even when one is queried.
-        text_records = [
-            dict(id=f"text:{key}", text=api._plain_text(value))
-            for key, value in dataset.text_dict.items()
-        ]
-        image_records = dataset_records(dataset, args.task_type, "image")
+        # Corpus-only IR selection uses the modality opposite the query:
+        # image->text uses corpus text and text->image uses corpus images.
+        if args.query_type == "image":
+            text_records = [
+                dict(id=f"text:{key}", text=api._plain_text(value))
+                for key, value in dataset.text_dict.items()
+            ]
+        elif args.query_type == "text":
+            image_records = dataset_records(
+                dataset, args.task_type, "image",
+            )
+        else:
+            raise ValueError(
+                "Corpus-only IR view selection requires query_type "
+                "'image' or 'text'"
+            )
     elif args.task_type == "tbpr":
         image_records = dataset_records(dataset, args.task_type, "image")
     else:
@@ -1026,7 +1034,10 @@ def run_encode(model_args, data, training, options, *, selection_strategy=None):
             strategy=selection_strategy.configuration if selection_strategy is not None else None, shuffle=shuffle,
             pool_mode=candidate_mode, token_variants=getattr(options, "view_selection_token_variants", False),
             prefix_tokens=getattr(options, "view_selection_prefix_tokens", False),
-            source_fingerprint=source_fingerprint)
+            source_fingerprint=source_fingerprint,
+            retrieval_query_type=(
+                args.query_type if getattr(args, "task_type", None) == "ir" else None
+            ))
         selection_path = explicit_path if explicit_path is not None else (
             views.selection_cache_path(data.sparse_output_dir, model_args.model_name_or_path,
                                        data.dataset_name, selection_key))

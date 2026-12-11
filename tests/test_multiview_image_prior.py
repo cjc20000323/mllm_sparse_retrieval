@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 from importlib import import_module
+import json
 import math
 from pathlib import Path
 import sys
@@ -46,7 +47,15 @@ class IndependentPriorSampler:
         self.calls = []
         self.token_calls = []
 
-    def fit(self, examples, _candidate_text, _template, _task_type, _limit):
+    def fit(
+        self,
+        examples,
+        _candidate_text,
+        _template,
+        _task_type,
+        _limit,
+        _batch_size=1,
+    ):
         self.calls.append(len(examples))
         return len(examples) <= 2
 
@@ -125,6 +134,60 @@ class MultiviewPriorArgumentsTests(unittest.TestCase):
             "--rerank-prior-mode", "dataset_image_online",
         ))
         self.assertFalse(online.use_rerank_prior_cache)
+
+    def test_open_domain_source_is_strict_and_n_controls_examples(self):
+        with TemporaryDirectory() as temporary:
+            args = multiview.arguments(self.base_argv(
+                "--rerank-prior-mode", "dataset_image_precomputed",
+                "--rerank-prior-source", "laion",
+                "--rerank-prior-source-root", temporary,
+                "--rerank-prior-source-limit", "17",
+            ))
+            self.assertEqual(args.rerank_prior_source, "laion")
+            self.assertEqual(args.rerank_prior_source_limit, 17)
+            self.assertEqual(args.rerank_prior_examples, 17)
+            self.assertEqual(args.rerank_prior_example_mode, "fixed")
+            self.assertEqual(
+                multiview.prior_source_path_component(args).split("-")[:2],
+                ["prior", "laion"],
+            )
+
+            with self.assertRaises(SystemExit):
+                with patch("sys.stderr"):
+                    multiview.arguments(self.base_argv(
+                        "--rerank-prior-mode", "dataset_image_online",
+                        "--rerank-prior-source", "infoseek",
+                        "--rerank-prior-source-root", temporary,
+                    ))
+
+    def test_auto_source_resolves_per_retrieval_task(self):
+        with TemporaryDirectory() as temporary:
+            remuq = multiview.arguments([
+                "search",
+                "--dataset-name", "remuq",
+                "--query-type", "image",
+                "--data-root", "data",
+                "--retrieval-model-name-or-path", "model",
+                "--ranker-model-name-or-path", "ranker",
+                "--rerank-template", "caption_generation",
+                "--rerank-prior-mode", "dataset_image_online",
+                "--rerank-prior-source", "auto",
+                "--rerank-prior-source-root", temporary,
+            ])
+            flickr = multiview.arguments(self.base_argv(
+                "--rerank-prior-mode", "dataset_image_online",
+                "--rerank-prior-source", "auto",
+                "--rerank-prior-source-root", temporary,
+            ))
+        self.assertEqual(remuq.rerank_prior_source, "infoseek")
+        self.assertEqual(flickr.rerank_prior_source, "unified")
+
+    def test_open_domain_source_requires_image_prior_mode(self):
+        with self.assertRaises(SystemExit):
+            with patch("sys.stderr"):
+                multiview.arguments(self.base_argv(
+                    "--rerank-prior-source", "unified",
+                ))
 
     def test_image_prior_accepts_it2t_and_caption_generation(self):
         args = multiview.arguments([
@@ -270,6 +333,27 @@ class MultiModelBatchDirectionTests(unittest.TestCase):
             ],
         )
 
+    def test_auto_open_domain_source_is_resolved_per_batch_job(self):
+        with TemporaryDirectory() as temporary:
+            jobs = multiview.batch_jobs(
+                [
+                    "search",
+                    "--data-root", temporary,
+                    "--rerank-prior-mode", "dataset_image_online",
+                    "--rerank-prior-source", "auto",
+                    "--rerank-prior-source-root", temporary,
+                ],
+                self.batch_environment(
+                    temporary,
+                    DATASETS="flickr llava",
+                    MODEL_FAMILIES="llava_mistral",
+                ),
+            )
+        self.assertEqual(
+            [(args.dataset_name, args.rerank_prior_source) for _, args, _ in jobs],
+            [("flickr", "unified"), ("llava", "infoseek")],
+        )
+
 
 class IndependentPriorPoolTests(unittest.TestCase):
     def test_ir_pool_uses_unique_images_only(self):
@@ -282,12 +366,13 @@ class IndependentPriorPoolTests(unittest.TestCase):
             sys.modules,
             {"qwen_vl_pipeline": SimpleNamespace(dataset_records=records)},
         ):
-            pool = adaptive._dataset_image_prior_example_pool(
+            pool, report = adaptive._dataset_image_prior_example_pool(
                 SimpleNamespace(task_type="ir", query_type="image"),
                 object(),
             )
         self.assertEqual([row["id"] for row in pool], ["a", "c"])
         self.assertTrue(all(row["text"] is None for row in pool))
+        self.assertEqual(report["mode"], "evaluation")
         records.assert_called_once()
         self.assertEqual(records.call_args.args[1:], ("ir", "image"))
 
@@ -300,7 +385,7 @@ class IndependentPriorPoolTests(unittest.TestCase):
             sys.modules,
             {"qwen_vl_pipeline": SimpleNamespace(dataset_records=records)},
         ):
-            pool = adaptive._dataset_image_prior_example_pool(
+            pool, report = adaptive._dataset_image_prior_example_pool(
                 SimpleNamespace(task_type="it2t", query_type="image"),
                 object(),
             )
@@ -308,6 +393,7 @@ class IndependentPriorPoolTests(unittest.TestCase):
             [(row["id"], row["text"]) for row in pool],
             [("q1", "first"), ("q2", "second")],
         )
+        self.assertEqual(report["mode"], "evaluation")
         self.assertEqual(records.call_args.args[1:], ("it2t", "query"))
 
 
@@ -513,6 +599,33 @@ class DatasetImagePriorScoringTests(unittest.TestCase):
             )
 
         self.assertEqual(token_probe.call_count, 2)
+
+    def test_fixed_source_count_selects_all_examples_in_probe_batches(self):
+        ranker = self.ranker()
+        select_examples = getattr(ranker, SELECT_DATASET_EXAMPLES)
+        pool = [
+            dict(id=str(index), image=bytes([index]), text=f"pair {index}")
+            for index in range(5)
+        ]
+        with patch.object(
+            ranker,
+            DATASET_EXAMPLES_FIT,
+            return_value=True,
+        ) as fit:
+            selected, sampling = select_examples(
+                pool,
+                ["target"],
+                "Image <image>\n<sent>\n",
+                "it2t",
+                example_mode="fixed",
+                examples=5,
+                max_tokens=0,
+                seed=7,
+                probe_batch_size=2,
+            )
+        self.assertEqual(len(selected), 5)
+        self.assertEqual(sampling["actual_count"], 5)
+        self.assertEqual(fit.call_args.args[-1], 2)
 
     def test_image_prior_averages_probabilities_before_log_and_returns_nll(self):
         ranker = self.ranker()
@@ -901,6 +1014,12 @@ class DatasetImagePriorScoringTests(unittest.TestCase):
             example_manifest=[{"id": "1"}],
             example_sampling={"mode": "fixed"},
             image_mode="anyres",
+            example_source={
+                "mode": "open_domain",
+                "source": "laion",
+                "root": "/data/LAION-115M",
+                "selected_count": 1,
+            },
         )
         self.assertEqual(
             image_mode["scoring"],
@@ -908,6 +1027,7 @@ class DatasetImagePriorScoringTests(unittest.TestCase):
         )
         self.assertEqual(image_mode["prior_mode"], "dataset_image_precomputed")
         self.assertEqual(image_mode["example_count"], 1)
+        self.assertEqual(image_mode["example_source"]["source"], "laion")
         self.assertEqual(image_mode["image_processing"]["image_mode"], "anyres")
         total_token_budget = prior_cache.prior_metadata(
             model, processor, model_args,
@@ -1021,8 +1141,63 @@ class DatasetImagePriorScoringTests(unittest.TestCase):
             prior_cache.fingerprint(it2t),
         )
 
+    def test_open_domain_cache_path_identifies_source_and_count(self):
+        metadata = {
+            "model": {"path": "/models/ranker"},
+            "dataset": "flickr",
+            "split": "test",
+            "example_source": {
+                "mode": "open_domain",
+                "source": "laion",
+                "root": "/data/LAION-115M",
+                "selected_count": 1000,
+            },
+        }
+        path = prior_cache.prior_cache_path(
+            Path("/cache"),
+            metadata,
+            "a" * 64,
+        )
+        self.assertIn("prior-laion-n1000-", path.as_posix())
+        changed = {
+            **metadata,
+            "example_source": {
+                **metadata["example_source"],
+                "root": "/data/other-laion",
+            },
+        }
+        self.assertNotEqual(
+            path,
+            prior_cache.prior_cache_path(
+                Path("/cache"),
+                changed,
+                "a" * 64,
+            ),
+        )
+
 
 class PriorValidationAndShellTests(unittest.TestCase):
+    def test_source_manifest_is_written_with_readable_provenance(self):
+        with TemporaryDirectory() as temporary:
+            path = multiview.write_prior_source_manifest(
+                Path(temporary),
+                {
+                    "example_sampling": {"actual_count": 2},
+                    "example_manifest": [{"id": "example"}],
+                },
+                {
+                    "mode": "open_domain",
+                    "source": "infoseek",
+                    "root": "/data/InfoSeek_MBEIR_test_1000",
+                    "selected_count": 2,
+                },
+                [{"id": "infoseek:q1"}],
+            )
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(path.name, "prior_source_manifest.json")
+        self.assertEqual(payload["source"]["source"], "infoseek")
+        self.assertEqual(payload["source_records"][0]["id"], "infoseek:q1")
+
     def test_validation_rejects_wrong_template_and_task(self):
         with self.assertRaises(ValueError):
             prior_cache.validate_rerank_prior_options(
@@ -1046,8 +1221,14 @@ class PriorValidationAndShellTests(unittest.TestCase):
             "RERANK_PRIOR_EXAMPLE_MAX_TOKENS",
             "RERANK_PRIOR_SEED",
             "RERANK_PRIOR_CACHE_DIR",
+            "RERANK_PRIOR_SOURCE",
+            "RERANK_PRIOR_SOURCE_ROOT",
+            "RERANK_PRIOR_SOURCE_LIMIT",
             "--rerank-prior-mode",
             "--rerank-prior-example-mode",
+            "--rerank-prior-source",
+            "--rerank-prior-source-root",
+            "--rerank-prior-source-limit",
         ):
             self.assertIn(value, script)
 
@@ -1070,6 +1251,8 @@ class PriorValidationAndShellTests(unittest.TestCase):
             'RERANK_PRIOR_EXAMPLE_MAX_TOKENS='
             '"${RERANK_PRIOR_EXAMPLE_MAX_TOKENS:-0}"',
             'RERANK_PRIOR_SEED="${RERANK_PRIOR_SEED:-42}"',
+            'RERANK_PRIOR_SOURCE="${RERANK_PRIOR_SOURCE:-auto}"',
+            'RERANK_PRIOR_SOURCE_LIMIT="${RERANK_PRIOR_SOURCE_LIMIT:-1000}"',
             'command -v "$DEEPSPEED_BIN"',
             'exec bash "$SCRIPT_DIR/three_stage_retrieval_pipeline_multiview.sh" "$@"',
         ):

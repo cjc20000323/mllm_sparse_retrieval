@@ -274,7 +274,8 @@ class ProbabilityMassStrategy:
         sampling = views.selection_sampling(options, mode, model_config=model.config)
         source_fingerprint = sampling.get("source_corpus_fingerprint")
         key = views.selection_cache_key(identity, dataset, source_split, mode, sampling,
-            options.adaptive_data_root, prior_prompt_mode=getattr(options, "view_pmi_prior_prompt_mode", None), pmi=views.resolve_pmi(options.view_selection_pmi), shuffle=shuffle, pool_mode=pool_mode, token_variants=getattr(options, "view_selection_token_variants", False), prefix_tokens=getattr(options, "view_selection_prefix_tokens", False), source_fingerprint=source_fingerprint)
+            options.adaptive_data_root, prior_prompt_mode=getattr(options, "view_pmi_prior_prompt_mode", None), pmi=views.resolve_pmi(options.view_selection_pmi), shuffle=shuffle, pool_mode=pool_mode, token_variants=getattr(options, "view_selection_token_variants", False), prefix_tokens=getattr(options, "view_selection_prefix_tokens", False), source_fingerprint=source_fingerprint,
+            retrieval_query_type=getattr(options, "retrieval_query_type", None))
         path = views.selection_cache_path(self.data.sparse_output_dir, self.model_args.model_name_or_path, dataset, key)
         if path.is_file():
             source = views.load_selection(path, identity=identity, dataset=dataset, selection_modality=mode,

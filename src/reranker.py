@@ -519,16 +519,29 @@ class Reranker:
             raise ValueError("Rerank prior example max tokens must be nonnegative")
         return min(model_limit, requested_max_tokens) if requested_max_tokens else model_limit
 
-    def _dataset_image_prior_examples_fit(self, examples, candidate_text, template,
-                                          task_type, input_limit):
+    def _dataset_image_prior_examples_fit(
+        self,
+        examples,
+        candidate_text,
+        template,
+        task_type,
+        input_limit,
+        batch_size=1,
+    ):
+        if type(batch_size) is not int or batch_size < 1:
+            raise ValueError("Dataset-image prior fit batch size must be positive")
         requests = self._dataset_image_prior_requests(
             "__prior_probe__", candidate_text, template, examples, task_type,
         )
-        inputs = self._processor_batch(
-            [item.text for item in requests], self._batch_images(requests),
-            truncation=False,
-        )
-        return int(inputs["input_ids"].shape[1]) <= input_limit
+        for start in range(0, len(requests), batch_size):
+            batch = requests[start:start + batch_size]
+            inputs = self._processor_batch(
+                [item.text for item in batch], self._batch_images(batch),
+                truncation=False,
+            )
+            if int(inputs["input_ids"].shape[1]) > input_limit:
+                return False
+        return True
 
     def _dataset_image_prior_request_tokens(self, examples, candidate_text, template,
                                             task_type):
@@ -579,7 +592,8 @@ class Reranker:
         if example_mode == "fixed":
             selected = ordered[:min(examples, len(ordered))]
             if not self._dataset_image_prior_examples_fit(
-                    selected, longest, template, task_type, input_limit):
+                    selected, longest, template, task_type, input_limit,
+                    probe_batch_size):
                 raise ValueError(
                     "Dataset-image prior examples and the longest corpus target exceed "
                     f"the rerank input limit {input_limit}"
@@ -1413,7 +1427,8 @@ class Reranker:
                                     rerank_type='pointwise', *,
                                     prior_mode=PRIOR_MODE_TEXT_ONLY, example_pool=None,
                                     example_mode='fixed', examples=2,
-                                    example_max_tokens=0, example_seed=42):
+                                    example_max_tokens=0, example_seed=42,
+                                    example_source=None):
         enabled = getattr(search_args, 'use_rerank_prior_cache', False)
         if prior_mode == PRIOR_MODE_TEXT_ONLY and not enabled:
             return None
@@ -1479,6 +1494,7 @@ class Reranker:
                 prior_mode=prior_mode, example_manifest=example_manifest,
                 example_sampling=example_sampling,
                 image_mode=getattr(search_args, "ranker_llava_image_mode", None),
+                example_source=example_source,
             )
 
             def score_batch(batch):
@@ -1514,6 +1530,8 @@ class Reranker:
                 example_sampling=example_sampling,
                 example_manifest=example_manifest,
             )
+            if example_source is not None:
+                self.prior_cache_report["example_source"] = example_source
         if not enabled and prior_mode != PRIOR_MODE_TEXT_ONLY and _is_main_process():
             print(
                 f"[prior-online] examples={example_sampling['actual_count']} "

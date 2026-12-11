@@ -1,4 +1,14 @@
 #!/usr/bin/env bash
+# This launcher restricts PMI view selection to corpus-derived examples.
+VIEW_SELECTION_SAMPLING_POLICY="${VIEW_SELECTION_SAMPLING_POLICY:-corpus_multiround}"
+case "${VIEW_SELECTION_SAMPLING_POLICY}" in
+    corpus_multiround|corpus_single_fixed|corpus_single_auto) ;;
+    *)
+        echo "This launcher requires a corpus_* VIEW_SELECTION_SAMPLING_POLICY." >&2
+        exit 2
+        ;;
+esac
+export VIEW_SELECTION_SAMPLING_POLICY
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/view_selection_sampling_policy.sh"
 set -euo pipefail
 
@@ -6,7 +16,8 @@ PROJECT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$PROJECT"
 
 # Configuration: edit the defaults below or set the same variables when running the script.
-ACTION="${ACTION:-all}"                    # all / encode / index / prepare / search
+ACTION="${ACTION:-all}"                    # all / encode / index / prepare / search / recover-stage2
+STAGING_ROOT="${STAGING_ROOT-}"
 # Single-job encode/prepare/all/search runs through DeepSpeed when GPUS>1.
 # Batch mode runs each model/dataset task sequentially with all GPUS.
 GPUS="${GPUS:-1}"
@@ -78,6 +89,11 @@ RERANK_PRIOR_EXAMPLES="${RERANK_PRIOR_EXAMPLES:-2}"
 RERANK_PRIOR_EXAMPLE_MAX_TOKENS="${RERANK_PRIOR_EXAMPLE_MAX_TOKENS:-0}"
 RERANK_PRIOR_SEED="${RERANK_PRIOR_SEED:-42}"
 RERANK_PRIOR_CACHE_DIR="${RERANK_PRIOR_CACHE_DIR:-${PROJECT}/cache/rerank_prior}"
+# evaluation keeps the legacy target-dataset pool. auto selects Unified for
+# Flickr/COCO and InfoSeek for ReMUQ/LLaVA. Explicit sources are validated.
+RERANK_PRIOR_SOURCE="${RERANK_PRIOR_SOURCE:-evaluation}"
+RERANK_PRIOR_SOURCE_ROOT="${RERANK_PRIOR_SOURCE_ROOT-}"
+RERANK_PRIOR_SOURCE_LIMIT="${RERANK_PRIOR_SOURCE_LIMIT:-1000}"
 
 ranker_family_directory() {
     case "${1,,}" in
@@ -99,12 +115,40 @@ if [[ "$ACTION" == index ]]; then
         --sparse-root "$SPARSE_ROOT" --threads "${SPARSE_THREADS:-16}" "$@"
 fi
 case "$ACTION" in
-    encode|prepare|all|search) ;;
-    *) echo "ACTION must be all, encode, prepare, search or index." >&2; exit 2 ;;
+    encode|prepare|all|search|recover-stage2) ;;
+    *) echo "ACTION must be all, encode, prepare, search, recover-stage2 or index." >&2; exit 2 ;;
 esac
+
+requested_staging_root="$STAGING_ROOT"
+if [[ "$ACTION" == recover-stage2 ]]; then
+    [[ "$batch_mode" == false ]] || {
+        echo "recover-stage2 does not support batch mode." >&2
+        exit 2
+    }
+    cli_args=("$@")
+    argument_index=0
+    while (( argument_index < ${#cli_args[@]} )); do
+        argument="${cli_args[argument_index]}"
+        next_index=$((argument_index + 1))
+        case "$argument" in
+            --staging-root)
+                requested_staging_root="${cli_args[next_index]-}"
+                ;;
+            --staging-root=*)
+                requested_staging_root="${argument#*=}"
+                ;;
+        esac
+        ((argument_index += 1))
+    done
+    [[ -n "$requested_staging_root" ]] || {
+        echo "recover-stage2 requires STAGING_ROOT or --staging-root." >&2
+        exit 2
+    }
+fi
 
 TBPR_TYPE="${TBPR_TYPE:-}"                 # TBPR only: type (default) or origin_type
 DATASET_SPLIT="${DATASET_SPLIT:-test}"
+VIEW_SELECTION_SPLIT="${VIEW_SELECTION_SPLIT:-$DATASET_SPLIT}"
 DATA_ROOT="${DATA_ROOT:-/root/gpufree-share}"
 ARTIFACT_ROOT="${ARTIFACT_ROOT:-multiview_artifacts}"
 SELECTION_CACHE_ROOT="${SELECTION_CACHE_ROOT:-sparse_output}"
@@ -147,6 +191,47 @@ if [[ "$VIEW_SELECTION_MODE" == all && "${USE_HIERARCHICAL_VIEWS,,}" =~ ^(false|
     echo "VIEW_SELECTION_MODE=all requires USE_HIERARCHICAL_VIEWS=true." >&2
     exit 2
 fi
+if [[ "$VIEW_SELECTION_MODE" == all ]]; then
+    echo "Corpus-only PMI requires probability_mass view selection." >&2
+    exit 2
+fi
+
+# Command-line options are forwarded after common_args, so validate any
+# explicit overrides before launching Python.
+requested_sampling_policy="$VIEW_SELECTION_SAMPLING_POLICY"
+requested_selection_mode="$VIEW_SELECTION_MODE"
+cli_args=("$@")
+argument_index=0
+while (( argument_index < ${#cli_args[@]} )); do
+    argument="${cli_args[argument_index]}"
+    next_index=$((argument_index + 1))
+    case "$argument" in
+        --view-selection-sampling-policy)
+            requested_sampling_policy="${cli_args[next_index]-}"
+            ;;
+        --view-selection-sampling-policy=*)
+            requested_sampling_policy="${argument#*=}"
+            ;;
+        --view-selection-mode)
+            requested_selection_mode="${cli_args[next_index]-}"
+            ;;
+        --view-selection-mode=*)
+            requested_selection_mode="${argument#*=}"
+            ;;
+    esac
+    ((argument_index += 1))
+done
+case "$requested_sampling_policy" in
+    corpus_multiround|corpus_single_fixed|corpus_single_auto) ;;
+    *)
+        echo "Override --view-selection-sampling-policy with a corpus_* value." >&2
+        exit 2
+        ;;
+esac
+[[ "$requested_selection_mode" == probability_mass ]] || {
+    echo "Corpus-only PMI requires --view-selection-mode probability_mass." >&2
+    exit 2
+}
 
 extra=()
 rerank=false
@@ -176,11 +261,15 @@ fi
 if [[ -n "$TBPR_TYPE" ]]; then
     extra+=(--tbpr-type "$TBPR_TYPE")
 fi
-if [[ -n "${VIEW_SELECTION_SPLIT:-}" ]]; then
-    extra+=(--view-selection-split "$VIEW_SELECTION_SPLIT")
-fi
+extra+=(--view-selection-split "$VIEW_SELECTION_SPLIT")
 if [[ -n "${DTYPE:-}" ]]; then
     extra+=(--dtype "$DTYPE")
+fi
+if [[ -n "${RERANK_PRIOR_SOURCE_ROOT:-}" ]]; then
+    extra+=(--rerank-prior-source-root "$RERANK_PRIOR_SOURCE_ROOT")
+fi
+if [[ "$ACTION" == recover-stage2 ]]; then
+    extra+=(--staging-root "$requested_staging_root")
 fi
 explicit_stage2_scorers=false
 for argument in "$@"; do
@@ -212,6 +301,7 @@ common_args=(
     --stage1-method "$STAGE1_METHOD" --stage1-depth "$STAGE1_DEPTH"
     "${stage2_args[@]}" --stage2-depth "$STAGE2_DEPTH"
     --view-selection-mode "$VIEW_SELECTION_MODE"
+    --view-selection-sampling-policy "$VIEW_SELECTION_SAMPLING_POLICY"
     --view-selection-rounds "$VIEW_SELECTION_ROUNDS" --view-selection-seed "$VIEW_SELECTION_SEED"
     --view-example-mode "$VIEW_EXAMPLE_MODE"
     --view-texts-per-round "$VIEW_TEXTS_PER_ROUND" --view-images-per-round "$VIEW_IMAGES_PER_ROUND"
@@ -223,6 +313,8 @@ common_args=(
     --rerank-prior-example-max-tokens "$RERANK_PRIOR_EXAMPLE_MAX_TOKENS"
     --rerank-prior-seed "$RERANK_PRIOR_SEED"
     --rerank-prior-cache-dir "$RERANK_PRIOR_CACHE_DIR"
+    --rerank-prior-source "${RERANK_PRIOR_SOURCE,,}"
+    --rerank-prior-source-limit "$RERANK_PRIOR_SOURCE_LIMIT"
     --retrieval-batch-size "${RETRIEVAL_BATCH_SIZE:-1}" --device "${DEVICE:-cuda}"
     --llava-image-mode "$LLAVA_IMAGE_MODE"
     --sparse-length "${SPARSE_LENGTH:-30}" --sparse-threads "${SPARSE_THREADS:-16}"

@@ -3144,9 +3144,30 @@ def _ranker_dataset_maps(dataset: Any, args: argparse.Namespace) -> tuple[Any, A
     return dataset.text_dict, img_filepath_map, dataset.img_dict
 
 
-def _dataset_image_prior_example_pool(args: argparse.Namespace, dataset: Any) -> list[dict[str, Any]]:
+def _dataset_image_prior_example_pool(
+    args: argparse.Namespace,
+    dataset: Any,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Select rerank-prior examples independently from view-selection samples."""
+    from rerank_prior_sources import (
+        PRIOR_SOURCE_EVALUATION,
+        evaluation_source_report,
+        load_open_domain_prior_source,
+    )
     from qwen_vl_pipeline import dataset_records
+
+    source = getattr(args, "rerank_prior_source", PRIOR_SOURCE_EVALUATION)
+    if source != PRIOR_SOURCE_EVALUATION:
+        source_root = getattr(args, "rerank_prior_source_root", None)
+        limit = getattr(args, "rerank_prior_source_limit", 0)
+        return load_open_domain_prior_source(
+            source=source,
+            root=source_root,
+            limit=limit,
+            seed=getattr(args, "rerank_prior_seed", 42),
+            task_type=args.task_type,
+            query_type=args.query_type,
+        )
 
     if args.task_type == "ir" and args.query_type == "image":
         records = dataset_records(dataset, "ir", "image")
@@ -3190,7 +3211,11 @@ def _dataset_image_prior_example_pool(args: argparse.Namespace, dataset: Any) ->
         pool.append(dict(id=identifier, image=image, text=text))
     if not pool:
         raise ValueError("Dataset-image reranking priors found no usable examples")
-    return pool
+    return pool, evaluation_source_report(
+        dataset=getattr(args, "dataset_name", None),
+        task_type=args.task_type,
+        query_type=args.query_type,
+    )
 
 
 def _native_ranker_run(args: argparse.Namespace, dataset: Any, run: Run) -> Any:
@@ -3316,6 +3341,31 @@ def run_stage3(
     # (also used by prior-cache candidate_key), rather than copying string maps.
     dataset = build_dataset(args)
     native_run = _native_ranker_run(args, dataset, hybrid_run)
+    prior_mode = getattr(args, "rerank_prior_mode", "text_only")
+    example_pool = None
+    example_source_report = None
+    example_source_records = None
+    if prior_mode != "text_only":
+        (
+            example_pool,
+            example_source_report,
+        ) = _dataset_image_prior_example_pool(args, dataset)
+        example_source_records = example_source_report.pop("records", None)
+        if distributed_context is None or distributed_context.is_main:
+            source = example_source_report.get("source", "evaluation")
+            if source == "evaluation":
+                print(
+                    f"[prior-source] evaluation dataset={args.dataset_name} "
+                    f"pool={len(example_pool)}",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[prior-source] source={source} "
+                    f"root={example_source_report['root']} "
+                    f"count={example_source_report['selected_count']}",
+                    flush=True,
+                )
     model, processor = _load_ranker_model(args, distributed_context)
     dataset.processor = processor
     text_map, img_filepath_map, img_path_map = _ranker_dataset_maps(dataset, args)
@@ -3344,7 +3394,6 @@ def run_stage3(
         fp16=args.ranker_dtype == "float16",
         task_type=args.task_type,
     )
-    prior_mode = getattr(args, "rerank_prior_mode", "text_only")
     use_prior_cache = (
         getattr(args, "use_rerank_prior_cache", False)
         or prior_mode == "dataset_image_precomputed"
@@ -3358,11 +3407,6 @@ def run_stage3(
             or prior_mode != "text_only"
         )
         if needs_prior_preparation:
-            example_pool = (
-                _dataset_image_prior_example_pool(args, dataset)
-                if prior_mode != "text_only"
-                else None
-            )
             search_args = SimpleNamespace(
                 modify_type=args.modify_type,
                 use_rerank_prior_cache=use_prior_cache,
@@ -3380,8 +3424,11 @@ def run_stage3(
                     examples=getattr(args, "rerank_prior_examples", 2),
                     example_max_tokens=getattr(args, "rerank_prior_example_max_tokens", 0),
                     example_seed=getattr(args, "rerank_prior_seed", 42),
+                    example_source=example_source_report,
                 )
             args._rerank_prior_report = prior_report
+            args._rerank_prior_source_report = example_source_report
+            args._rerank_prior_source_records = example_source_records
             if timing is not None:
                 timing.prior_cache = prior_report
         with _compute_scope(timing if hybrid_run else None, "reranking", model=model):

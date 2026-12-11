@@ -20,7 +20,7 @@ from typing import Any
 
 
 # Increment when the definition of the text-only inputs or NLL changes.
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 DEFAULT_CACHE_DIR = Path(__file__).resolve().parents[1] / "cache" / "rerank_prior"
 PRIOR_MODE_TEXT_ONLY = "text_only"
 PRIOR_MODE_DATASET_IMAGE_PRECOMPUTED = "dataset_image_precomputed"
@@ -154,7 +154,7 @@ def _checkpoint(path, revision=None):
 def prior_metadata(model, processor, model_args, training_args, data_args, *, dataset,
                    query_type, template_name, prefix, candidates,
                    prior_mode=PRIOR_MODE_TEXT_ONLY, example_manifest=None,
-                   example_sampling=None, image_mode=None):
+                   example_sampling=None, image_mode=None, example_source=None):
     tokenizer = getattr(processor, "tokenizer", processor)
     backend = getattr(tokenizer, "backend_tokenizer", None)
     backend_state = json.loads(backend.to_str()) if backend is not None else None
@@ -219,6 +219,8 @@ def prior_metadata(model, processor, model_args, training_args, data_args, *, da
             example_sampling=example_sampling,
             example_count=len(example_manifest),
         )
+        if example_source is not None:
+            metadata["example_source"] = example_source
     return metadata
 
 
@@ -246,6 +248,34 @@ class PriorCacheCollectives:
 
 def _slug(value):
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", str(value)).strip("._") or "unknown"
+
+
+def prior_cache_path(root, metadata, digest=None):
+    root = Path(root).expanduser()
+    if digest is None:
+        digest = fingerprint(metadata)
+    model = metadata["model"]
+    model_name = Path(model.get("path") or model.get("name") or "model").name
+    source = metadata.get("example_source")
+    source_segments = []
+    if source and source.get("mode") == "open_domain":
+        root_hash = hashlib.sha256(
+            str(source["root"]).encode("utf-8")
+        ).hexdigest()[:8]
+        source_segments = [
+            (
+                f"prior-{_slug(source['source'])}-"
+                f"n{int(source['selected_count'])}-{root_hash}"
+            )
+        ]
+    return (
+        root
+        / _slug(model_name)
+        / _slug(metadata["dataset"])
+        / _slug(metadata["split"])
+        / Path(*source_segments)
+        / f"{digest}.json"
+    ).resolve()
 
 
 def _validated_scores(entries, candidates):
@@ -288,11 +318,8 @@ def load_or_build_prior_cache(metadata, candidates, score_batch, batch_size, *, 
     digests = group.gather(digest)
     if any(item != digest for item in digests):
         raise ValueError("Ranks disagree about the model/template/candidate pool for the prior cache")
-    model = metadata["model"]
-    model_name = Path(model.get("path") or model.get("name") or "model").name
     root = Path(cache_dir).expanduser() if cache_dir else DEFAULT_CACHE_DIR
-    path = (root / _slug(model_name) / _slug(metadata["dataset"]) /
-            _slug(metadata["split"]) / f"{digest}.json").resolve()
+    path = prior_cache_path(root, metadata, digest)
     packet = None
     if group.rank == 0:
         read_started = time.perf_counter()

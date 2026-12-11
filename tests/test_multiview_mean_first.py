@@ -251,6 +251,28 @@ class MeanFirstArgumentsTests(unittest.TestCase):
                     "--retrieval-model-name-or-path", "model",
                 ])
 
+    def test_shell_exposes_recover_stage2(self):
+        script = (
+            ROOT / "scripts" / "three_stage_retrieval_pipeline_multiview.sh"
+        ).read_text(encoding="utf-8")
+        self.assertIn('STAGING_ROOT="${STAGING_ROOT-}"', script)
+        self.assertIn(
+            "encode|prepare|all|search|recover-stage2",
+            script,
+        )
+        self.assertIn(
+            "recover-stage2 does not support batch mode.",
+            script,
+        )
+        self.assertIn(
+            "recover-stage2 requires STAGING_ROOT or --staging-root.",
+            script,
+        )
+        self.assertIn(
+            'extra+=(--staging-root "$requested_staging_root")',
+            script,
+        )
+
     def test_recover_stage2_requires_one_scorer(self):
         with redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit):

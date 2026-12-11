@@ -334,7 +334,10 @@ def selection_location(settings, model, data, training, identity, *, backend=Non
                                     shuffle=option_shuffle.for_options(options,identity,data.dataset_name,views.view_pool(candidate_mode)),
                                     pool_mode=candidate_mode, token_variants=getattr(options, "view_selection_token_variants", False),
                                     prefix_tokens=getattr(options, "view_selection_prefix_tokens", False),
-                                    source_fingerprint=source_fingerprint)
+                                    source_fingerprint=source_fingerprint,
+                                    retrieval_query_type=(
+                                        data.query_type if training.task_type == "ir" else None
+                                    ))
     return views.selection_cache_path(settings.roots["sparse"], model.model_name_or_path, data.dataset_name, key), key, strategy
 
 

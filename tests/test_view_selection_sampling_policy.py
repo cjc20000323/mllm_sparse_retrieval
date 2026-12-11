@@ -51,6 +51,47 @@ def sampling_options(policy):
 
 
 class SamplingPolicyTests(unittest.TestCase):
+    def test_ir_direction_is_part_of_selection_cache_key(self):
+        identity = {"family": "llava_mistral", "path": "/models/retriever"}
+        sampling = {"rounds": 20, "seed": 42}
+        common = dict(
+            identity=identity,
+            dataset="flickr",
+            source_split="test",
+            mode="text",
+            sampling=sampling,
+            data_root=ROOT / "data",
+            pmi=True,
+            source_fingerprint="a" * 64,
+        )
+        image_key = adaptive_views.selection_cache_key(
+            **common,
+            retrieval_query_type="image",
+        )
+        text_key = adaptive_views.selection_cache_key(
+            **common,
+            retrieval_query_type="text",
+        )
+        self.assertEqual(image_key["retrieval_query_type"], "image")
+        self.assertEqual(text_key["retrieval_query_type"], "text")
+        self.assertNotEqual(
+            adaptive_views.digest(image_key),
+            adaptive_views.digest(text_key),
+        )
+        image_path = adaptive_views.selection_cache_path(
+            ROOT / "sparse",
+            "/models/retriever",
+            "flickr",
+            image_key,
+        )
+        text_path = adaptive_views.selection_cache_path(
+            ROOT / "sparse",
+            "/models/retriever",
+            "flickr",
+            text_key,
+        )
+        self.assertNotEqual(image_path, text_path)
+
     def test_legacy_sampling_metadata_is_unchanged(self):
         options = sampling_options("legacy")
         with (
@@ -190,18 +231,54 @@ class SamplingPolicyTests(unittest.TestCase):
             ),
         )
         model = SimpleNamespace(model_name_or_path="model")
-        data = SimpleNamespace(dataset_name="RSTPReid")
+        data = SimpleNamespace(dataset_name="RSTPReid", query_type="text")
         training = SimpleNamespace(task_type="tbpr")
         identity = {"family": "llava_mistral", "path": "model"}
         _, key, _ = adaptive_retrieval_batch.selection_location(
             settings, model, data, training, identity, backend=backend,
         )
         self.assertEqual(key["selection_modality"], "image")
+        self.assertNotIn("retrieval_query_type", key)
         self.assertEqual(key["source_corpus_fingerprint"], fingerprint)
         self.assertEqual(
             key["sampling"]["source_corpus_fingerprint"],
             fingerprint,
         )
+
+    def test_batch_ir_selection_location_includes_query_direction(self):
+        fingerprint = "d" * 64
+        options = adaptive_view_overlap.OverlapViewArguments(
+            view_selection_sampling_policy="corpus_multiround",
+            view_selection_modality="both",
+            view_selection_rounds=20,
+            view_selection_seed=42,
+            view_example_mode="fixed",
+            view_texts_per_round=8,
+            view_images_per_round=2,
+            adaptive_data_root=str(ROOT / "data"),
+        )
+        settings = SimpleNamespace(
+            options=options,
+            selection_split="test",
+            roots={"data": ROOT / "data", "sparse": ROOT / "sparse"},
+        )
+        backend = SimpleNamespace(
+            make_args=lambda *_args: SimpleNamespace(dataset_split=None),
+            pipeline_module=lambda: object(),
+            selection_source_pools=lambda _args, _api, _mode, *, sampling_policy: (
+                [], [], "text", fingerprint,
+            ),
+        )
+        model = SimpleNamespace(model_name_or_path="model")
+        data = SimpleNamespace(dataset_name="flickr", query_type="image")
+        training = SimpleNamespace(task_type="ir", encode_type="text")
+        identity = {"family": "llava_mistral", "path": "model"}
+        path, key, _ = adaptive_retrieval_batch.selection_location(
+            settings, model, data, training, identity, backend=backend,
+        )
+        self.assertEqual(key["selection_modality"], "text")
+        self.assertEqual(key["retrieval_query_type"], "image")
+        self.assertIn("view_selection", path.as_posix())
 
     def test_reused_selection_rejects_missing_corpus_provenance(self):
         selection = {"sampling": {"sampling_policy": "corpus_multiround"}}
@@ -298,8 +375,31 @@ class CorpusSourcePoolTests(unittest.TestCase):
             use_freeret_dense=False,
         )
 
-    def test_ir_uses_complete_split_for_both_query_directions(self):
+    def test_ir_image_query_uses_text_corpus_only(self):
         dataset = SimpleNamespace(text_dict={"a": "red shirt", "b": "red shirt"})
+        api = SimpleNamespace(
+            build_dataset=lambda _args: dataset,
+            _plain_text=lambda value: value,
+        )
+        records = Mock()
+        with (
+            patch.dict(
+                sys.modules,
+                {"qwen_vl_pipeline": SimpleNamespace(dataset_records=records)},
+            ),
+            patch.object(prompt_constraints, PROMPT_CONSTRAINTS_ACTIVE, return_value=False),
+        ):
+            texts, images, mode, fingerprint = adaptive_view_encoding.selection_source_pools(
+                self.args("ir", "image"), api, sampling_policy="corpus_multiround",
+            )
+        self.assertEqual(len(texts), 1)
+        self.assertEqual(images, [])
+        self.assertEqual(mode, "text")
+        self.assertEqual(len(fingerprint), 64)
+        records.assert_not_called()
+
+    def test_ir_text_query_uses_image_corpus_only(self):
+        dataset = SimpleNamespace(text_dict={"query": "must not be selected"})
         api = SimpleNamespace(
             build_dataset=lambda _args: dataset,
             _plain_text=lambda value: value,
@@ -313,26 +413,46 @@ class CorpusSourcePoolTests(unittest.TestCase):
                 {"id": "img2", "text": "another", "image": "/data/a.jpg"},
             ]
 
-        for query_type in ("image", "text"):
-            with self.subTest(query_type=query_type):
-                calls.clear()
-                with (
-                    patch.dict(
-                        sys.modules,
-                        {"qwen_vl_pipeline": SimpleNamespace(dataset_records=Mock(side_effect=records))},
-                    ),
-                    patch.object(prompt_constraints, PROMPT_CONSTRAINTS_ACTIVE, return_value=False),
-                ):
-                    texts, images, mode, fingerprint = adaptive_view_encoding.selection_source_pools(
-                        self.args("ir", query_type), api, sampling_policy="corpus_multiround",
-                    )
-                # The complete split is corpus by the approved IR exception;
-                # one modality may therefore coincide with the lexical query side.
-                self.assertEqual(len(texts), 1)
-                self.assertEqual(len(images), 1)
-                self.assertEqual(mode, "both")
-                self.assertEqual(calls, [("ir", "image")])
-                self.assertEqual(len(fingerprint), 64)
+        with (
+            patch.dict(
+                sys.modules,
+                {"qwen_vl_pipeline": SimpleNamespace(dataset_records=Mock(side_effect=records))},
+            ),
+            patch.object(prompt_constraints, PROMPT_CONSTRAINTS_ACTIVE, return_value=False),
+        ):
+            texts, images, mode, fingerprint = adaptive_view_encoding.selection_source_pools(
+                self.args("ir", "text"), api, sampling_policy="corpus_multiround",
+            )
+        self.assertEqual(texts, [])
+        self.assertEqual(len(images), 1)
+        self.assertEqual(mode, "image")
+        self.assertEqual(calls, [("ir", "image")])
+        self.assertEqual(len(fingerprint), 64)
+
+    def test_ir_legacy_sampling_keeps_both_modalities(self):
+        dataset = SimpleNamespace(text_dict={"a": "red shirt"})
+        api = SimpleNamespace(
+            build_dataset=lambda _args: dataset,
+            _plain_text=lambda value: value,
+        )
+        records = Mock(return_value=[
+            {"id": "img", "text": "caption", "image": "/data/a.jpg"},
+        ])
+        with (
+            patch.dict(
+                sys.modules,
+                {"qwen_vl_pipeline": SimpleNamespace(dataset_records=records)},
+            ),
+            patch.object(prompt_constraints, PROMPT_CONSTRAINTS_ACTIVE, return_value=False),
+        ):
+            texts, images, mode, fingerprint = adaptive_view_encoding.selection_source_pools(
+                self.args("ir", "text"), api, sampling_policy="legacy",
+            )
+        self.assertEqual(len(texts), 1)
+        self.assertEqual(len(images), 1)
+        self.assertEqual(mode, "both")
+        self.assertIsNone(fingerprint)
+        records.assert_called_once_with(dataset, "ir", "image")
 
     def test_tbpr_uses_images_only(self):
         dataset = SimpleNamespace(text_dict={"query": "person description"})
@@ -426,6 +546,47 @@ class CorpusSourcePoolTests(unittest.TestCase):
 
 
 class ShellPolicyPropagationTests(unittest.TestCase):
+    def test_multiview_launcher_forces_corpus_only_pmi_sampling(self):
+        script = (
+            ROOT / "scripts" / "three_stage_retrieval_pipeline_multiview.sh"
+        ).read_text(encoding="utf-8")
+        default = (
+            'VIEW_SELECTION_SAMPLING_POLICY='
+            '"${VIEW_SELECTION_SAMPLING_POLICY:-corpus_multiround}"'
+        )
+        self.assertIn(default, script)
+        self.assertLess(script.index(default), script.index("source "))
+        self.assertIn(
+            "corpus_multiround|corpus_single_fixed|corpus_single_auto",
+            script,
+        )
+        self.assertIn(
+            "This launcher requires a corpus_* "
+            "VIEW_SELECTION_SAMPLING_POLICY.",
+            script,
+        )
+        self.assertIn(
+            '--view-selection-sampling-policy '
+            '"$VIEW_SELECTION_SAMPLING_POLICY"',
+            script,
+        )
+        self.assertIn(
+            "Corpus-only PMI requires probability_mass view selection.",
+            script,
+        )
+        self.assertIn(
+            "Override --view-selection-sampling-policy with a corpus_* value.",
+            script,
+        )
+        self.assertIn(
+            "Corpus-only PMI requires --view-selection-mode probability_mass.",
+            script,
+        )
+        self.assertIn(
+            'VIEW_SELECTION_SPLIT="${VIEW_SELECTION_SPLIT:-$DATASET_SPLIT}"',
+            script,
+        )
+
     def test_all_three_stage_and_adaptive_encode_scripts_share_policy(self):
         scripts = ROOT / "scripts"
         targets = sorted(scripts.glob("three_stage_retrieval_pipeline*.sh"))
