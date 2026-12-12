@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+from dataclasses import dataclass
 import gc
 from hashlib import sha256
 import inspect
@@ -50,6 +51,14 @@ QUERY_TYPES = {"ir": ("image", "text"), "tbpr": ("text",), "t2it": ("text",), "i
 DEFAULT_TBPR_TYPE = "type"
 TEXT_ENCODING_VERSION = 1
 IMAGE_ENCODING_VERSION = 2
+STAGE1_RAW_BUNDLE_VERSION = 1
+STAGE2_ENCODING_BUNDLE_VERSION = 1
+STAGE2_VIEWS_FILE = "views.npy"
+STAGE2_VIEW_SUMS_FILE = "view_sums.npy"
+STAGE2_PACKED_WHOLE_FILE = "packed_whole_raw.npy"
+WHOLE_SOURCE_NONE = "none"
+WHOLE_SOURCE_STAGE1 = "stage1_whole"
+WHOLE_SOURCE_STAGE2 = "stage2_packed_whole"
 MEAN_WITH_WHOLE = "mean_views_with_whole"
 MEAN_SCORERS = ("mean_views", MEAN_WITH_WHOLE)
 THREE_STAGE = "three_stage"
@@ -68,6 +77,15 @@ VIEW_SELECTION_SAMPLING_POLICIES = (
 )
 ALL_VIEWS_STRATEGY = "all_hierarchical_views"
 ResultT = TypeVar("ResultT")
+
+
+@dataclass(frozen=True)
+class Stage2BatchEncoding:
+    """All corpus/query representations derived from one packed Stage 2 forward."""
+
+    views: np.ndarray
+    view_sums: np.ndarray
+    packed_whole: np.ndarray
 
 
 def absolute_path_without_resolving(path):
@@ -305,7 +323,8 @@ def arguments(argv=None):
                              "Use --stage2-scorers for a space-separated list.")
     parser.add_argument("--stage2-scorers", nargs="+", choices=STAGE2_SCORERS,
                         help="Run multiple Stage 2 multiview methods in one distributed job. "
-                             "With-whole modes include Stage 1 whole vectors. "
+                             "Three-stage with-whole modes use Stage 1 whole vectors; "
+                             "mean_first mean_views_with_whole uses the packed whole component. "
                              "Mean modes average raw vectors before L2 normalization.")
     parser.add_argument("--retrieval-order", choices=RETRIEVAL_ORDERS, default=THREE_STAGE,
                         help="three_stage keeps whole-vector retrieval then view reranking; "
@@ -1141,51 +1160,91 @@ def index_stage1(sparse_root, *, threads):
     return index
 
 
+def encode_stage2_bundle_batch(encoder, batch, dimension):
+    import torch.nn.functional as F
+
+    batch_size = len(batch)
+    view_count = len(encoder.selected)
+    view_shape = (batch_size, view_count, dimension)
+    whole_shape = (batch_size, dimension)
+    raw_views, packed_whole = encoder.encode_dense_view_bundle(batch)
+    if tuple(raw_views.shape) != view_shape:
+        raise ValueError(
+            f"Expected raw view embeddings of shape {view_shape}, got {tuple(raw_views.shape)}"
+        )
+    if tuple(packed_whole.shape) != whole_shape:
+        raise ValueError(
+            f"Expected packed whole embeddings of shape {whole_shape}, got {tuple(packed_whole.shape)}"
+        )
+    raw_views = raw_views.float()
+    packed_whole = packed_whole.float()
+    views = checked_vectors(F.normalize(raw_views, dim=-1).cpu().numpy(), view_shape)
+    view_sums = checked_finite(raw_views.sum(dim=1).cpu().numpy(), whole_shape)
+    packed_whole = checked_finite(packed_whole.cpu().numpy(), whole_shape)
+    return Stage2BatchEncoding(views=views, view_sums=view_sums, packed_whole=packed_whole)
+
+
 def encode_stage2_batch(encoder, batch, dimension, *, pooled):
-    shape = (len(batch), len(encoder.selected), dimension)
-    if pooled:
-        vectors = encoder.encode_dense_views(batch, normalize=False)
-        if vectors.shape != shape:
-            raise ValueError(f"Expected raw view embeddings of shape {shape}, got {tuple(vectors.shape)}")
-        sums = vectors.float().sum(dim=1).cpu().numpy()
-        return checked_finite(sums, (len(batch), dimension))
-    return checked_vectors(encoder.encode_dense_views(batch).cpu().numpy(), shape)
+    """Compatibility wrapper for callers that need one legacy representation."""
+    encoding = encode_stage2_bundle_batch(encoder, batch, dimension)
+    return encoding.view_sums if pooled else encoding.views
 
 
-def build_stage2(path, encoder, records, dimension, batch_size, *, pooled=False, rank=0, world=1):
+def build_stage2(path, encoder, records, dimension, batch_size, *, rank=0, world=1):
     from tqdm import tqdm
 
-    if pooled:
-        base_filename, dtype, shape = "view_sums", np.float32, (len(records), dimension)
-    else:
-        base_filename, dtype, shape = "views", np.float16, (len(records), len(encoder.selected), dimension)
-    filename = f"{base_filename}_rank{rank:04d}.npy" if world > 1 else f"{base_filename}.npy"
-    vectors = np.lib.format.open_memmap(path / filename, mode="w+", dtype=dtype, shape=shape)
+    row_count = len(records)
+    view_count = len(encoder.selected)
+    specifications = (
+        (STAGE2_VIEWS_FILE, np.float16, (row_count, view_count, dimension)),
+        (STAGE2_VIEW_SUMS_FILE, np.float32, (row_count, dimension)),
+        (STAGE2_PACKED_WHOLE_FILE, np.float32, (row_count, dimension)),
+    )
+    arrays = {}
+    for filename, dtype, shape in specifications:
+        shard_name = (
+            f"{Path(filename).stem}_rank{rank:04d}.npy"
+            if world > 1 else filename
+        )
+        arrays[filename] = np.lib.format.open_memmap(
+            path / shard_name, mode="w+", dtype=dtype, shape=shape,
+        )
     offset = 0
     parts = batches(records, batch_size)
     try:
         for batch in tqdm(parts, total=(len(records) + batch_size - 1) // batch_size, desc="Encode Stage 2 corpus"):
-            vectors[offset:offset + len(batch)] = encode_stage2_batch(encoder, batch, dimension, pooled=pooled)
+            encoding = encode_stage2_bundle_batch(encoder, batch, dimension)
+            stop = offset + len(batch)
+            arrays[STAGE2_VIEWS_FILE][offset:stop] = encoding.views
+            arrays[STAGE2_VIEW_SUMS_FILE][offset:stop] = encoding.view_sums
+            arrays[STAGE2_PACKED_WHOLE_FILE][offset:stop] = encoding.packed_whole
             offset += len(batch)
-        vectors.flush()
+        for array in arrays.values():
+            array.flush()
     finally:
-        del vectors
+        del arrays
 
 
-def finalize_stage2(path, records, dimension, pooled, view_count, world):
+def finalize_stage2(path, records, dimension, view_count, world):
     if world == 1:
         write_ids(path, records)
         return
-    base_filename = "view_sums" if pooled else "views"
-    dtype = np.float32 if pooled else np.float16
-    row_shape = (dimension,) if pooled else (view_count, dimension)
-    shards = load_rank_shards(
-        path, f"{base_filename}.npy", (len(records), *row_shape), dtype,
-        world=world, total_rows=len(records),
+    specifications = (
+        (STAGE2_VIEWS_FILE, np.float16, (len(records), view_count, dimension)),
+        (STAGE2_VIEW_SUMS_FILE, np.float32, (len(records), dimension)),
+        (STAGE2_PACKED_WHOLE_FILE, np.float32, (len(records), dimension)),
     )
-    close_rank_shards(shards)
+    for filename, dtype, shape in specifications:
+        shards = load_rank_shards(
+            path, filename, shape, dtype,
+            world=world, total_rows=len(records),
+        )
+        close_rank_shards(shards)
     write_ids(path, records)
-    print(f"Stage 2 artifact finalized with {world} rank shards: {path}", flush=True)
+    print(
+        f"Stage 2 bundle finalized with {world} rank shards and three representations: {path}",
+        flush=True,
+    )
 
 
 def all_hierarchical_views_selection():
@@ -1571,19 +1630,25 @@ def mean_vectors(view_sums, whole_vectors, selected_count, ids, kind) -> np.ndar
 def build_mean_index(
     path: Path,
     stage2_path: Path,
-    whole_path: Path | None,
     corpus_ids: list[str],
     dimension: int,
     selected_count: int,
+    whole_source: str,
     rank: int,
     world: int,
 ) -> None:
     """Write one normalized corpus-mean shard for the distributed rank."""
     shape = (len(corpus_ids), dimension)
-    view_sums = load_corpus_vectors(stage2_path, "view_sums.npy", corpus_ids, shape, np.float32)
+    view_sums = load_corpus_vectors(
+        stage2_path, STAGE2_VIEW_SUMS_FILE, corpus_ids, shape, np.float32,
+    )
     whole_vectors = None
-    if whole_path is not None:
-        whole_vectors = load_corpus_vectors(whole_path, "whole_raw.npy", corpus_ids, shape, np.float32)
+    if whole_source == WHOLE_SOURCE_STAGE2:
+        whole_vectors = load_corpus_vectors(
+            stage2_path, STAGE2_PACKED_WHOLE_FILE, corpus_ids, shape, np.float32,
+        )
+    elif whole_source != WHOLE_SOURCE_NONE:
+        raise ValueError(f"Unsupported mean-index whole source: {whole_source}")
     start = len(corpus_ids) * rank // world
     end = len(corpus_ids) * (rank + 1) // world
     local_ids = corpus_ids[start:end]
@@ -1607,17 +1672,19 @@ def finalize_mean_index(path: Path, corpus_ids: list[str], world: int) -> None:
     write_ids(path, [{"id": identifier} for identifier in corpus_ids])
 
 
-def encode_mean_query_batch(args, aspect, whole, batch, dimension) -> np.ndarray:
+def encode_mean_query_batch(args, aspect, batch, dimension) -> np.ndarray:
     ids = [row["id"] for row in batch]
-    view_sums = encode_stage2_batch(aspect, batch, dimension, pooled=True)
+    encoding = encode_stage2_bundle_batch(aspect, batch, dimension)
     whole_vectors = None
     if args.stage2_scorer == MEAN_WITH_WHOLE:
-        _, whole_vectors = encode_stage1_batch(whole, batch, dimension, keep_raw=True)
-    return mean_vectors(view_sums, whole_vectors, len(aspect.selected), ids, "query")
+        whole_vectors = encoding.packed_whole
+    return mean_vectors(
+        encoding.view_sums, whole_vectors, len(aspect.selected), ids, "query",
+    )
 
 
 def recall_mean_stage1(
-    args, path, aspect, whole, queries, corpus_ids, dimension, *,
+    args, path, aspect, queries, corpus_ids, dimension, *,
     rank=0, world=1,
 ):
     """Retrieve the complete corpus with normalized mean vectors."""
@@ -1629,7 +1696,7 @@ def recall_mean_stage1(
     run = {}
     with query_progress(len(queries), "Stage 1", rank, world) as progress:
         for batch in batches(queries, args.retrieval_batch_size):
-            values = encode_mean_query_batch(args, aspect, whole, batch, dimension)
+            values = encode_mean_query_batch(args, aspect, batch, dimension)
             run.update(search_batch(
                 index, values, lookup, [row["id"] for row in batch], args.stage1_depth,
             ))
@@ -1641,20 +1708,21 @@ def mean_index_configuration(
     config: dict[str, Any],
     scorer: str,
     selected_count: int,
-    views_artifact_fingerprint: str,
-    whole_artifact_fingerprint: str | None,
+    stage2_artifact_fingerprint: str,
+    whole_source: str,
 ) -> dict[str, Any]:
+    if whole_source not in (WHOLE_SOURCE_NONE, WHOLE_SOURCE_STAGE2):
+        raise ValueError(f"Unsupported mean-index whole source: {whole_source}")
     result = dict(
         config,
-        mean_index_version=1,
+        mean_index_version=2,
         retrieval_order=MEAN_FIRST,
         scorer=scorer,
         selected_count=selected_count,
         representation="l2_normalized_component_mean",
-        views_artifact_fingerprint=views_artifact_fingerprint,
+        stage2_artifact_fingerprint=stage2_artifact_fingerprint,
+        whole_source=whole_source,
     )
-    if whole_artifact_fingerprint is not None:
-        result["whole_artifact_fingerprint"] = whole_artifact_fingerprint
     return result
 
 
@@ -1663,9 +1731,10 @@ def mean_first_metadata(
     *,
     mean_index_path: Path,
     views_path: Path,
-    whole_path: Path | None,
     selection: dict[str, Any],
     scorer: str,
+    whole_source: str,
+    stage2_artifact_fingerprint: str,
     stage1_depth: int,
     device: str,
     retrieval_batch_size: int,
@@ -1676,14 +1745,16 @@ def mean_first_metadata(
         stage1_scorer=scorer,
         stage1_artifact=str(mean_index_path),
         views_artifact=str(views_path),
+        stage2_artifact_fingerprint=stage2_artifact_fingerprint,
         selection=selection,
         stage1_depth=stage1_depth,
         device=device,
         retrieval_batch_size=retrieval_batch_size,
         sparse_threads=None,
+        whole_source=whole_source,
     )
-    if whole_path is not None:
-        result["whole_raw_artifact"] = str(whole_path)
+    if whole_source == WHOLE_SOURCE_STAGE2:
+        result["packed_whole_artifact"] = str(views_path / STAGE2_PACKED_WHOLE_FILE)
     return result
 
 
@@ -1697,7 +1768,10 @@ def rank_stage2(args, stage1, path, encoder, queries, corpus_ids, dimension, *,
     view_scorer = VIEW_SCORERS_WITH_WHOLE.get(scorer, scorer)
     whole_shape = (len(corpus_ids), dimension)
     shape = whole_shape if pooled else (len(corpus_ids), view_count, dimension)
-    filename, dtype = ("view_sums.npy", np.float32) if pooled else ("views.npy", np.float16)
+    filename, dtype = (
+        (STAGE2_VIEW_SUMS_FILE, np.float32)
+        if pooled else (STAGE2_VIEWS_FILE, np.float16)
+    )
     candidates = load_corpus_vectors(path, filename, corpus_ids, shape, dtype)
     offsets = {doc: index for index, doc in enumerate(corpus_ids)}
     whole_candidates = None
@@ -1710,7 +1784,8 @@ def rank_stage2(args, stage1, path, encoder, queries, corpus_ids, dimension, *,
     nonempty = [query for query in queries if stage1[query["id"]]]
     with query_progress(len(nonempty), "Stage 2", rank, world) as progress:
         for batch in batches(nonempty, args.retrieval_batch_size):
-            vectors = encode_stage2_batch(encoder, batch, dimension, pooled=pooled)
+            encoding = encode_stage2_bundle_batch(encoder, batch, dimension)
+            vectors = encoding.view_sums if pooled else encoding.views
             for query, vector in zip(batch, vectors, strict=True):
                 qid = query["id"]
                 docs = _top_ids(stage1[qid], args.stage1_depth)
@@ -1806,7 +1881,67 @@ def corpus_config(args, records, model_identity, dimension):
                 corpus_modality=modality, corpus=digest(contents))
 
 
+def encoding_execution_configuration(args, *, distributed=False):
+    device_type = (
+        "cuda"
+        if distributed else
+        str(getattr(args, "device", "cpu")).split(":", 1)[0]
+    )
+    return {
+        "device_type": device_type,
+        "retrieval_batch_size": int(args.retrieval_batch_size),
+    }
+
+
+def stage1_artifact_configuration(config, args, encoder, *, execution):
+    return dict(
+        config,
+        method=args.stage1_method,
+        sparse_length=args.sparse_length if encoder.sparse else None,
+        stage1_encoding_bundle_version=STAGE1_RAW_BUNDLE_VERSION,
+        stores_raw_whole=True,
+        representation="whole_input_last_token_fp32",
+        execution=execution,
+    )
+
+
 def aspect_artifact_configuration(
+    config,
+    family,
+    selection,
+    task_type,
+    tbpr_type,
+    view_position_mode,
+    *,
+    retrieval_batch_size,
+    device_type,
+):
+    from adaptive_view_encoding import TBPR_PROMPT_5
+
+    view_prompt_type = TBPR_PROMPT_5 if task_type == "tbpr" and tbpr_type == "type" else None
+    result = dict(
+        config,
+        views=selection["selected"],
+        views_fingerprint=selection["views_fingerprint"],
+    )
+    if view_prompt_type is not None:
+        result["view_prompt_type"] = view_prompt_type
+    if view_position_mode != DEFAULT_VIEW_POSITION_MODE and family in TARGET_LLAVA_FAMILIES:
+        result["view_position_mode"] = view_position_mode
+    result["stage2_encoding_bundle_version"] = STAGE2_ENCODING_BUNDLE_VERSION
+    result["representations"] = {
+        "views": "l2_normalized_per_view_fp16",
+        "view_sums": "unnormalized_raw_view_sum_fp32",
+        "packed_whole": "packed_row0_last_hidden_fp32",
+    }
+    result["execution"] = {
+        "device_type": device_type,
+        "retrieval_batch_size": int(retrieval_batch_size),
+    }
+    return result, view_prompt_type
+
+
+def legacy_aspect_artifact_configuration(
     config,
     family,
     selection,
@@ -1816,6 +1951,7 @@ def aspect_artifact_configuration(
     *,
     pooled,
 ):
+    """Reconstruct old manifests only for recover-stage2 compatibility."""
     from adaptive_view_encoding import TBPR_PROMPT_5
 
     view_prompt_type = TBPR_PROMPT_5 if task_type == "tbpr" and tbpr_type == "type" else None
@@ -1830,7 +1966,7 @@ def aspect_artifact_configuration(
         result["view_position_mode"] = view_position_mode
     if pooled:
         result["representation"] = "raw_view_sum_fp32"
-    return result, view_prompt_type
+    return result
 
 
 def recover_stage2_artifact(
@@ -1841,6 +1977,7 @@ def recover_stage2_artifact(
     view_count,
     pooled,
     configuration,
+    bundle=None,
 ):
     from adaptive_views import atomic_json
 
@@ -1855,28 +1992,50 @@ def recover_stage2_artifact(
         raise ValueError(f"Staging and final artifact must share a parent directory: {staging} vs {final}")
     if final.exists():
         raise FileExistsError(f"Final Stage 2 artifact already exists: {final}")
-    base_filename = "view_sums" if pooled else "views"
-    dtype = np.float32 if pooled else np.float16
-    row_shape = (dimension,) if pooled else (view_count, dimension)
-    shard_paths = rank_shard_paths(staging, f"{base_filename}.npy")
-    shards = load_rank_shards(
-        staging, f"{base_filename}.npy", (len(records), *row_shape), dtype,
-        world=len(shard_paths), total_rows=len(records),
-    )
-    close_rank_shards(shards)
-    partial_global = staging / f"{base_filename}.npy"
-    if partial_global.exists():
-        archived_partial = staging / f"{base_filename}.partial.npy"
-        if archived_partial.exists():
-            raise FileExistsError(f"Partial artifact backup already exists: {archived_partial}")
-        partial_global.rename(archived_partial)
-        print(f"Preserved interrupted global artifact: {archived_partial}", flush=True)
+    if bundle is None:
+        bundle = (
+            configuration.get("stage2_encoding_bundle_version")
+            == STAGE2_ENCODING_BUNDLE_VERSION
+        )
+    if bundle:
+        specifications = (
+            (STAGE2_VIEWS_FILE, np.float16, (len(records), view_count, dimension)),
+            (STAGE2_VIEW_SUMS_FILE, np.float32, (len(records), dimension)),
+            (STAGE2_PACKED_WHOLE_FILE, np.float32, (len(records), dimension)),
+        )
+    else:
+        filename, dtype, row_shape = (
+            ("view_sums.npy", np.float32, (dimension,))
+            if pooled else
+            ("views.npy", np.float16, (view_count, dimension))
+        )
+        specifications = ((filename, dtype, (len(records), *row_shape)),)
+    shard_count = None
+    for filename, dtype, shape in specifications:
+        shard_paths = rank_shard_paths(staging, filename)
+        if shard_count is None:
+            shard_count = len(shard_paths)
+        elif len(shard_paths) != shard_count:
+            raise ValueError("Stage 2 bundle files contain different rank-shard counts")
+        shards = load_rank_shards(
+            staging, filename, shape, dtype,
+            world=shard_count, total_rows=len(records),
+        )
+        close_rank_shards(shards)
+    for filename, _, _ in specifications:
+        partial_global = staging / filename
+        if partial_global.exists():
+            archived_partial = staging / f"{partial_global.stem}.partial.npy"
+            if archived_partial.exists():
+                raise FileExistsError(f"Partial artifact backup already exists: {archived_partial}")
+            partial_global.rename(archived_partial)
+            print(f"Preserved interrupted global artifact: {archived_partial}", flush=True)
     write_ids(staging, records)
     atomic_json(staging / "manifest.json", configuration)
     staging.rename(final)
     print(
         f"Recovered Stage 2 artifact: {final} "
-        f"({len(shard_paths)} rank shards, rows={len(records)})",
+        f"({shard_count} rank shards, rows={len(records)})",
         flush=True,
     )
     return final
@@ -1906,18 +2065,30 @@ def recover_stage2(args):
     pooled = args.stage2_scorer in MEAN_SCORERS
     aspect_config, _ = aspect_artifact_configuration(
         config, family, selection, args.task_type, args.tbpr_type, view_position_mode,
-        pooled=pooled,
+        retrieval_batch_size=args.retrieval_batch_size,
+        device_type=str(getattr(args, "device", "cpu")).split(":", 1)[0],
     )
     fingerprint = views.digest(aspect_config)[:16]
     staging = args.staging_root
+    is_bundle = staging.name.startswith(f".views-{fingerprint}-")
+    if not is_bundle:
+        legacy_config = legacy_aspect_artifact_configuration(
+            config, family, selection, args.task_type, args.tbpr_type,
+            view_position_mode, pooled=pooled,
+        )
+        fingerprint = views.digest(legacy_config)[:16]
+        is_bundle = False
     if not staging.name.startswith(f".views-{fingerprint}-"):
         raise ValueError(
-            f"Staging directory {staging} does not match reconstructed artifact fingerprint {fingerprint}; "
+            f"Staging directory {staging} does not match any reconstructed artifact fingerprint; "
             "use the original dataset, model, prompts, selection and position settings"
         )
+    if not is_bundle:
+        aspect_config = legacy_config
     final = args.artifact_root / args.dataset_name / f"views-{fingerprint}"
     return recover_stage2_artifact(
-        staging, final, records, dimension, len(selection["selected"]), pooled, aspect_config,
+        staging, final, records, dimension, len(selection["selected"]), pooled,
+        aspect_config, bundle=is_bundle,
     )
 
 
@@ -1959,32 +2130,33 @@ def retrieve(args, distributed_context=None) -> dict[str, Any]:
         getattr(args, "view_position_mode", DEFAULT_VIEW_POSITION_MODE)
     )
     mean_first = args.retrieval_order == MEAN_FIRST
-    keep_raw = args.stage2_scorer in WHOLE_SCORERS
-    pooled = args.stage2_scorer in MEAN_SCORERS
+    keep_query_whole = args.stage2_scorer in WHOLE_SCORERS
+    execution = encoding_execution_configuration(
+        args, distributed=context.is_distributed,
+    )
     world_size = context.world_size
     local_records, _, _ = record_shard(records, context.rank, world_size)
     stage1_path = None
     whole_config = None
-    if not mean_first or args.stage2_scorer == MEAN_WITH_WHOLE:
-        whole_config = dict(
-            config,
-            method=args.stage1_method,
-            sparse_length=args.sparse_length if whole.sparse else None,
+    whole_fingerprint = None
+    if not mean_first:
+        whole_config = stage1_artifact_configuration(
+            config, args, whole, execution=execution,
         )
-        if keep_raw:
-            whole_config["stores_raw_whole"] = True
+        whole_fingerprint = views.digest(whole_config)
         stage1_path = distributed_artifact(
             context,
             args.artifact_root / args.dataset_name
-            / f"whole-{args.stage1_method}-{views.digest(whole_config)[:16]}",
+            / f"whole-{args.stage1_method}-{whole_fingerprint[:16]}",
             whole_config,
             prepare=will_prepare,
             build=lambda path: build_stage1(
-                path, whole, local_records, dimension, keep_raw=keep_raw,
+                path, whole, local_records, dimension, keep_raw=True,
                 rank=context.rank, world=world_size,
             ),
             finalize=lambda path: finalize_stage1(
-                path, records, dimension, keep_raw=keep_raw, sparse=whole.sparse, world=world_size,
+                path, records, dimension, keep_raw=True,
+                sparse=whole.sparse, world=world_size,
             ),
         )
     aspect_model_args = SimpleNamespace(
@@ -1995,8 +2167,10 @@ def retrieve(args, distributed_context=None) -> dict[str, Any]:
         aspect_model_args.view_position_mode = view_position_mode
     aspect_config, view_prompt_type = aspect_artifact_configuration(
         config, family, selection, args.task_type, args.tbpr_type, view_position_mode,
-        pooled=pooled,
+        retrieval_batch_size=args.retrieval_batch_size,
+        device_type=execution["device_type"],
     )
+    aspect_fingerprint = views.digest(aspect_config)
     aspect = AdaptiveEncoder(model, processor, aspect_model_args, SimpleNamespace(
         dataset_name=args.dataset_name, sparse_manual=False, reps_loc="after_pad", tbpr_type=args.tbpr_type,
         view_prompt_type=view_prompt_type,
@@ -2004,25 +2178,30 @@ def retrieve(args, distributed_context=None) -> dict[str, Any]:
     stage2_path = distributed_artifact(
         context,
         args.artifact_root / args.dataset_name
-        / f"views-{views.digest(aspect_config)[:16]}",
+        / f"views-{aspect_fingerprint[:16]}",
         aspect_config,
         prepare=will_prepare,
         build=lambda path: build_stage2(
             path, aspect, local_records, dimension, args.retrieval_batch_size,
-            pooled=pooled, rank=context.rank, world=world_size,
+            rank=context.rank, world=world_size,
         ),
         finalize=lambda path: finalize_stage2(
-            path, records, dimension, pooled, len(selection["selected"]), world_size,
+            path, records, dimension, len(selection["selected"]), world_size,
         ),
     )
     mean_index_path = None
     if mean_first:
+        whole_source = (
+            WHOLE_SOURCE_STAGE2
+            if args.stage2_scorer == MEAN_WITH_WHOLE
+            else WHOLE_SOURCE_NONE
+        )
         mean_index_config = mean_index_configuration(
             config,
             args.stage2_scorer,
             len(selection["selected"]),
-            views.digest(aspect_config),
-            views.digest(whole_config) if whole_config is not None else None,
+            aspect_fingerprint,
+            whole_source,
         )
         mean_index_path = distributed_artifact(
             context,
@@ -2031,8 +2210,8 @@ def retrieve(args, distributed_context=None) -> dict[str, Any]:
             mean_index_config,
             prepare=will_prepare,
             build=lambda path: build_mean_index(
-                path, stage2_path, stage1_path, [record["id"] for record in records], dimension,
-                len(selection["selected"]), context.rank, world_size,
+                path, stage2_path, [record["id"] for record in records], dimension,
+                len(selection["selected"]), whole_source, context.rank, world_size,
             ),
             finalize=lambda path: finalize_mean_index(
                 path, [record["id"] for record in records], world_size,
@@ -2047,6 +2226,7 @@ def retrieve(args, distributed_context=None) -> dict[str, Any]:
     artifacts = {
         "stage1": None if stage1_path is None else str(stage1_path),
         "stage2": str(stage2_path),
+        "packed_whole": str(stage2_path / STAGE2_PACKED_WHOLE_FILE),
         "mean_index": None if mean_index_path is None else str(mean_index_path),
     }
     if not will_search:
@@ -2071,17 +2251,26 @@ def retrieve(args, distributed_context=None) -> dict[str, Any]:
             config,
             mean_index_path=mean_index_path,
             views_path=stage2_path,
-            whole_path=stage1_path,
             selection=selection,
             scorer=args.stage2_scorer,
+            whole_source=whole_source,
+            stage2_artifact_fingerprint=aspect_fingerprint,
             stage1_depth=args.stage1_depth,
             device=args.device,
             retrieval_batch_size=args.retrieval_batch_size,
         )
     else:
+        whole_source = (
+            WHOLE_SOURCE_STAGE1
+            if args.stage2_scorer in WHOLE_SCORERS
+            else WHOLE_SOURCE_NONE
+        )
         metadata = dict(config, stage1_artifact=str(stage1_path), stage2_artifact=str(stage2_path),
+                        stage1_artifact_fingerprint=whole_fingerprint,
+                        stage2_artifact_fingerprint=aspect_fingerprint,
                         selection=selection, stage1_method=args.stage1_method, stage1_depth=args.stage1_depth,
                         stage2_scorer=args.stage2_scorer, stage2_depth=args.stage2_depth,
+                        whole_source=whole_source,
                         device=args.device, retrieval_batch_size=args.retrieval_batch_size,
                         sparse_threads=args.sparse_threads if whole.sparse else None)
     if view_position_mode != DEFAULT_VIEW_POSITION_MODE and family in TARGET_LLAVA_FAMILIES:
@@ -2118,7 +2307,7 @@ def retrieve(args, distributed_context=None) -> dict[str, Any]:
     if mean_first:
         def run_local_mean_stage1():
             local_run = recall_mean_stage1(
-                args, mean_index_path, aspect, whole, local_queries, corpus_ids, dimension,
+                args, mean_index_path, aspect, local_queries, corpus_ids, dimension,
                 rank=context.rank, world=context.world_size,
             )
             api._validate_query_coverage(local_expected, local_run, "Mean Stage 1 local")
@@ -2150,7 +2339,8 @@ def retrieve(args, distributed_context=None) -> dict[str, Any]:
 
     def run_local_stage1():
         local_run, raw_queries = recall_stage1(
-            args, stage1_path, whole, local_queries, corpus_ids, dimension, keep_raw=keep_raw,
+            args, stage1_path, whole, local_queries, corpus_ids, dimension,
+            keep_raw=keep_query_whole,
             rank=context.rank, world=context.world_size,
         )
         api._validate_query_coverage(local_expected, local_run, "Stage 1 local")
@@ -2163,7 +2353,8 @@ def retrieve(args, distributed_context=None) -> dict[str, Any]:
         context,
         lambda: rank_stage2(
             args, local_first, stage2_path, aspect, local_queries, corpus_ids, dimension,
-            whole_path=stage1_path if keep_raw else None, whole_queries=whole_queries,
+            whole_path=stage1_path if keep_query_whole else None,
+            whole_queries=whole_queries,
             rank=context.rank, world=context.world_size,
         ),
     )

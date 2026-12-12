@@ -441,12 +441,18 @@ class AdaptiveEncoder:
         return sparse, dense
 
     @torch.inference_mode()
-    def encode_dense_views(self, records, *, normalize=True):
-        """Return one dense vector per selected aspect, in selection order."""
+    def encode_dense_view_bundle(self, records):
+        """Return raw selected-view vectors and whole-input vectors from one forward."""
         if full_prompt.enabled(self.model_args) or self.single_view_repeat or lens.enabled(self.model_args):
             raise ValueError("Dense aspect encoding requires the standard isolated aspect prompts")
         _, hidden = self._forward_packed(records, dense_only=True)
-        vectors = torch.stack([row[1:] for row in hidden]).float()
+        raw_views = torch.stack([row[1:] for row in hidden]).float()
+        packed_whole = torch.stack([row[0] for row in hidden]).float()
+        return raw_views, packed_whole
+
+    def encode_dense_views(self, records, *, normalize=True):
+        """Return one dense vector per selected aspect, in selection order."""
+        vectors, _ = self.encode_dense_view_bundle(records)
         return F.normalize(vectors, dim=-1) if normalize else vectors
 
     def _forward_packed(self, records, *, dense_only=False):
