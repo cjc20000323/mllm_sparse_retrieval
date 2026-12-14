@@ -3265,6 +3265,7 @@ def _dispatch_stage3_rerank(
     training_args: Any,
     model_args: Any,
     *, progress_observer: Any = None,
+    distributed_context: Optional[DistributedContext] = None,
 ) -> Any:
     common_kwargs = {
         "rerank_batch_size": args.rerank_batch_size,
@@ -3293,6 +3294,7 @@ def _dispatch_stage3_rerank(
             training_args,
             model_args,
             search_args,
+            distributed_context=distributed_context,
             **common_kwargs,
         )
     return ranker.rerank(
@@ -3331,7 +3333,17 @@ def run_stage3(
     if args.rerank_type != "pointwise":
         raise ValueError("当前新流水线使用现有 Reranker 的 pointwise 实现，请设置 --rerank-type pointwise。")
 
-    if not hybrid_run and progress_observer is not None:
+    distributed_online_memoization = (
+        getattr(args, "rerank_prior_mode", "text_only")
+        == "dataset_image_online"
+        and distributed_context is not None
+        and distributed_context.is_distributed
+    )
+    if (
+        not hybrid_run
+        and progress_observer is not None
+        and not distributed_online_memoization
+    ):
         # An empty profiling worker still joins control rounds, but needs no model.
         for _ in progress_observer.iterate((), total_items=0, item_count=lambda item: 1):
             pass
@@ -3440,6 +3452,7 @@ def run_stage3(
                 data_args,
                 training_args,
                 model_args,
+                distributed_context=distributed_context,
                 **observer_kwargs,
             )
     finally:

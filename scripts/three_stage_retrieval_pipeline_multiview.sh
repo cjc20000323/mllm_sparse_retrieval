@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# This launcher restricts PMI view selection to corpus-derived examples.
+# This launcher keeps probability-mass PMI sampling corpus-only while also
+# supporting the all-view image-prior setup, which does not sample views.
 VIEW_SELECTION_SAMPLING_POLICY="${VIEW_SELECTION_SAMPLING_POLICY:-corpus_multiround}"
 case "${VIEW_SELECTION_SAMPLING_POLICY}" in
-    corpus_multiround|corpus_single_fixed|corpus_single_auto) ;;
+    legacy|corpus_multiround|corpus_single_fixed|corpus_single_auto) ;;
     *)
-        echo "This launcher requires a corpus_* VIEW_SELECTION_SAMPLING_POLICY." >&2
+        echo "VIEW_SELECTION_SAMPLING_POLICY must be legacy or corpus_*." >&2
         exit 2
         ;;
 esac
@@ -168,6 +169,7 @@ case "${RETRIEVAL_ORDER}" in
     *) echo "RETRIEVAL_ORDER must be three_stage or mean_first." >&2; exit 2 ;;
 esac
 VIEW_PROBABILITY_MASS_THRESHOLD="${VIEW_PROBABILITY_MASS_THRESHOLD:-0.95}"
+VIEW_PROBABILITY_MASS_INCLUDE_CROSSING="${VIEW_PROBABILITY_MASS_INCLUDE_CROSSING:-false}"
 # probability_mass: retain the probability-ranked prefix; all: retain hierarchical A-J.
 VIEW_SELECTION_MODE="${VIEW_SELECTION_MODE:-probability_mass}"
 VIEW_SELECTION_MODE="${VIEW_SELECTION_MODE,,}"
@@ -191,10 +193,23 @@ if [[ "$VIEW_SELECTION_MODE" == all && "${USE_HIERARCHICAL_VIEWS,,}" =~ ^(false|
     echo "VIEW_SELECTION_MODE=all requires USE_HIERARCHICAL_VIEWS=true." >&2
     exit 2
 fi
-if [[ "$VIEW_SELECTION_MODE" == all ]]; then
-    echo "Corpus-only PMI requires probability_mass view selection." >&2
-    exit 2
-fi
+case "$VIEW_SELECTION_MODE" in
+    all)
+        [[ "$VIEW_SELECTION_SAMPLING_POLICY" == legacy ]] || {
+            echo "VIEW_SELECTION_MODE=all requires VIEW_SELECTION_SAMPLING_POLICY=legacy." >&2
+            exit 2
+        }
+        ;;
+    probability_mass)
+        case "$VIEW_SELECTION_SAMPLING_POLICY" in
+            corpus_multiround|corpus_single_fixed|corpus_single_auto) ;;
+            *)
+                echo "VIEW_SELECTION_MODE=probability_mass requires a corpus_* sampling policy." >&2
+                exit 2
+                ;;
+        esac
+        ;;
+esac
 
 # Command-line options are forwarded after common_args, so validate any
 # explicit overrides before launching Python.
@@ -221,17 +236,27 @@ while (( argument_index < ${#cli_args[@]} )); do
     esac
     ((argument_index += 1))
 done
-case "$requested_sampling_policy" in
-    corpus_multiround|corpus_single_fixed|corpus_single_auto) ;;
+case "$requested_selection_mode" in
+    all)
+        [[ "$requested_sampling_policy" == legacy ]] || {
+            echo "--view-selection-mode all requires --view-selection-sampling-policy legacy." >&2
+            exit 2
+        }
+        ;;
+    probability_mass)
+        case "$requested_sampling_policy" in
+            corpus_multiround|corpus_single_fixed|corpus_single_auto) ;;
+            *)
+                echo "--view-selection-mode probability_mass requires a corpus_* sampling policy." >&2
+                exit 2
+                ;;
+        esac
+        ;;
     *)
-        echo "Override --view-selection-sampling-policy with a corpus_* value." >&2
+        echo "VIEW_SELECTION_MODE must be probability_mass or all." >&2
         exit 2
         ;;
 esac
-[[ "$requested_selection_mode" == probability_mass ]] || {
-    echo "Corpus-only PMI requires --view-selection-mode probability_mass." >&2
-    exit 2
-}
 
 extra=()
 rerank=false
@@ -254,6 +279,15 @@ case "${USE_VIEW_PMI,,}" in
     true|1|yes) extra+=(--view-selection-pmi) ;;
     false|0|no) ;;
     *) echo "USE_VIEW_PMI must be true or false." >&2; exit 2 ;;
+esac
+probability_mass_rule_args=()
+case "${VIEW_PROBABILITY_MASS_INCLUDE_CROSSING,,}" in
+    true|1|yes) probability_mass_rule_args+=(--view-probability-mass-include-crossing) ;;
+    false|0|no) ;;
+    *)
+        echo "VIEW_PROBABILITY_MASS_INCLUDE_CROSSING must be true or false." >&2
+        exit 2
+        ;;
 esac
 if [[ -n "${VIEW_PMI_PRIOR_PROMPT_MODE:-}" ]]; then
     extra+=(--view-pmi-prior-prompt-mode "${VIEW_PMI_PRIOR_PROMPT_MODE,,}")
@@ -305,7 +339,8 @@ common_args=(
     --view-selection-rounds "$VIEW_SELECTION_ROUNDS" --view-selection-seed "$VIEW_SELECTION_SEED"
     --view-example-mode "$VIEW_EXAMPLE_MODE"
     --view-texts-per-round "$VIEW_TEXTS_PER_ROUND" --view-images-per-round "$VIEW_IMAGES_PER_ROUND"
-    --view-probability-mass-threshold "$VIEW_PROBABILITY_MASS_THRESHOLD" "$pool_flag"
+    --view-probability-mass-threshold "$VIEW_PROBABILITY_MASS_THRESHOLD"
+    "${probability_mass_rule_args[@]}" "$pool_flag"
     --view-example-max-tokens "${VIEW_EXAMPLE_MAX_TOKENS:-16384}"
     --rerank-prior-mode "$RERANK_PRIOR_MODE"
     --rerank-prior-example-mode "$RERANK_PRIOR_EXAMPLE_MODE"

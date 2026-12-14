@@ -9,18 +9,19 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 
+from image_utils import palette_safe_rgb
 from qwen_vl_prompts import ASSISTANT, METHODS, TURN_END, render_user, retrieval_prompt
 
 
 def read_image(source):
     if isinstance(source, Image.Image):
-        return source.convert("RGB")
+        return palette_safe_rgb(source)
     if isinstance(source, dict):
         source = source.get("bytes") if source.get("bytes") is not None else source.get("path")
     if isinstance(source, (bytes, bytearray, memoryview)):
         source = BytesIO(bytes(source))
     with Image.open(source) as image:
-        return image.convert("RGB").copy()
+        return palette_safe_rgb(image).copy()
 
 
 @dataclass

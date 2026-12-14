@@ -195,6 +195,8 @@ class AdaptiveViewArguments:
     lens_cache_root: str = ""
     view_probability_mass: bool = field(default=False, metadata={"help": "Stop before the next probability-ranked view would exceed the threshold; keep at least one; incompatible with overlap"})
     view_probability_mass_threshold: float = field(default=0.9, metadata={"help": "Cumulative normalized probability threshold in [0,1]; 1 selects all views"})
+    view_probability_mass_include_crossing: bool = field(default=False, metadata={
+        "help": "Keep the first view that makes cumulative probability exceed the threshold, then stop"})
     view_selection_hierarchical: bool = field(default=False, metadata={
         "help": "Use the ten primary/secondary dimension perspectives (A-J) instead of the original A-T pool"})
     view_selection_shuffle: bool = False
@@ -961,6 +963,7 @@ def load_selection(path, *, identity=None, dataset=None, selection_modality=None
                    view_selection_prefix_tokens=False,
                    view_selection_hierarchical=None, view_example_mode=None, view_example_max_tokens=None,
                    view_probability_mass=None, view_probability_mass_threshold=None,
+                   view_probability_mass_include_crossing=None,
                    allow_legacy_probability_mass_source=False):
     path = Path(path).expanduser()
     value = json.loads(path.read_text(encoding="utf-8"))
@@ -1023,8 +1026,13 @@ def load_selection(path, *, identity=None, dataset=None, selection_modality=None
                                     prefix_tokens=uses_prefix_tokens(value),
                                     example_configuration=example_policy)
     import adaptive_view_probability_mass as probability_mass
-    probability_mass.validate_requested(value, view_probability_mass, view_probability_mass_threshold,
-                                        allow_legacy_source=allow_legacy_probability_mass_source)
+    probability_mass.validate_requested(
+        value,
+        view_probability_mass,
+        view_probability_mass_threshold,
+        include_crossing=view_probability_mass_include_crossing,
+        allow_legacy_source=allow_legacy_probability_mass_source,
+    )
     if probability_mass.is_selection(value):
         count = probability_mass.validate_selection(value, allow_legacy_source=allow_legacy_probability_mass_source)
         fingerprint = probability_mass.fingerprint(value)

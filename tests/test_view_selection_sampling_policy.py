@@ -546,7 +546,7 @@ class CorpusSourcePoolTests(unittest.TestCase):
 
 
 class ShellPolicyPropagationTests(unittest.TestCase):
-    def test_multiview_launcher_forces_corpus_only_pmi_sampling(self):
+    def test_multiview_launcher_supports_all_views_and_corpus_only_pmi(self):
         script = (
             ROOT / "scripts" / "three_stage_retrieval_pipeline_multiview.sh"
         ).read_text(encoding="utf-8")
@@ -557,12 +557,11 @@ class ShellPolicyPropagationTests(unittest.TestCase):
         self.assertIn(default, script)
         self.assertLess(script.index(default), script.index("source "))
         self.assertIn(
-            "corpus_multiround|corpus_single_fixed|corpus_single_auto",
+            "legacy|corpus_multiround|corpus_single_fixed|corpus_single_auto",
             script,
         )
         self.assertIn(
-            "This launcher requires a corpus_* "
-            "VIEW_SELECTION_SAMPLING_POLICY.",
+            "VIEW_SELECTION_SAMPLING_POLICY must be legacy or corpus_*.",
             script,
         )
         self.assertIn(
@@ -571,15 +570,23 @@ class ShellPolicyPropagationTests(unittest.TestCase):
             script,
         )
         self.assertIn(
-            "Corpus-only PMI requires probability_mass view selection.",
+            "VIEW_SELECTION_MODE=all requires "
+            "VIEW_SELECTION_SAMPLING_POLICY=legacy.",
             script,
         )
         self.assertIn(
-            "Override --view-selection-sampling-policy with a corpus_* value.",
+            "VIEW_SELECTION_MODE=probability_mass requires a corpus_* "
+            "sampling policy.",
             script,
         )
         self.assertIn(
-            "Corpus-only PMI requires --view-selection-mode probability_mass.",
+            "--view-selection-mode all requires "
+            "--view-selection-sampling-policy legacy.",
+            script,
+        )
+        self.assertIn(
+            "--view-selection-mode probability_mass requires a corpus_* "
+            "sampling policy.",
             script,
         )
         self.assertIn(

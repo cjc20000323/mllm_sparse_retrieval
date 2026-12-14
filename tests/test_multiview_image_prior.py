@@ -8,9 +8,11 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+import warnings
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from PIL import Image
 import torch
 
 
@@ -23,6 +25,8 @@ multiview = import_module("three_stage_retrieval_pipeline_multiview")
 adaptive = import_module("three_stage_retrieval_pipeline_adaptive_views")
 prior_cache = import_module("rerank_prior_cache")
 reranker_module = import_module("reranker")
+qwen_vl_encoding = import_module("qwen_vl_encoding")
+image_utils = import_module("image_utils")
 
 CONFIGURE_RERANK_PROCESSOR = "configure_rerank_processor"
 DATASET_EXAMPLES_FIT = "_dataset_image_prior_examples_fit"
@@ -33,6 +37,7 @@ SELECT_DATASET_EXAMPLES = "_select_dataset_image_prior_examples"
 DATASET_PRIOR_NLL = "_dataset_image_prior_nll"
 DATASET_PRIOR_REQUESTS = "_dataset_image_prior_requests"
 DATASET_PRIOR_SCORER = "_dataset_image_prior_scorer"
+PREPARE_ONLINE_PRIOR = "_prepare_online_dataset_image_prior_scores"
 TARGET_TOKEN_LOG_PROBABILITIES = "target_token_log_probabilities"
 BATCH_RERANK = "_batch_rerank"
 PREPARE_CAPTION_PRIOR_CACHE = "prepare_caption_prior_cache"
@@ -395,6 +400,39 @@ class IndependentPriorPoolTests(unittest.TestCase):
         )
         self.assertEqual(report["mode"], "evaluation")
         self.assertEqual(records.call_args.args[1:], ("it2t", "query"))
+
+
+class PaletteImageConversionTests(unittest.TestCase):
+    @staticmethod
+    def palette_image():
+        image = Image.new("P", (2, 1))
+        image.putpalette([255, 0, 0, 0, 255, 0] + [0, 0, 0] * 254)
+        image.putdata([0, 1])
+        image.info["transparency"] = b"\x00\xff"
+        return image
+
+    def test_palette_transparency_bytes_convert_without_warning(self):
+        image = self.palette_image()
+        expected = list(image.convert("RGBA").convert("RGB").getdata())
+
+        conversions = (
+            image_utils.palette_safe_rgb,
+            qwen_vl_encoding.read_image,
+            getattr(reranker_module.Reranker, "_read_image"),
+        )
+        for convert in conversions:
+            with self.subTest(convert=convert), warnings.catch_warnings(
+                record=True,
+            ) as caught:
+                warnings.simplefilter("always")
+                actual = convert(image)
+
+            self.assertEqual(actual.mode, "RGB")
+            self.assertEqual(list(actual.getdata()), expected)
+            self.assertFalse(any(
+                "Palette images with Transparency expressed in bytes" in str(item.message)
+                for item in caught
+            ))
 
 
 class DatasetImagePriorScoringTests(unittest.TestCase):
@@ -965,6 +1003,240 @@ class DatasetImagePriorScoringTests(unittest.TestCase):
             )
         self.assertEqual(online["execution"], "online")
         unused_cache.assert_not_called()
+
+    def test_online_prior_reuses_unique_candidates_within_run(self):
+        ranker = self.ranker()
+        ranker.text_map = {"a": "target-a", "b": "target-b", "c": "target-c"}
+        ranker._caption_prior_texts = dict(ranker.text_map)
+        ranker.prior_cache_report = {"example_manifest": [{"id": "example"}]}
+        first_run = {
+            "q1": {"a": 0.9, "b": 0.8},
+            "q2": {"b": 0.95, "a": 0.7},
+        }
+        second_run = {"q3": {"c": 0.9, "b": 0.8}}
+        score_calls = []
+
+        def score(candidates, *_args, **_kwargs):
+            score_calls.append([candidate_id for candidate_id, _ in candidates])
+            return [
+                {"a": 1.0, "b": 2.0, "c": 3.0}[candidate_id]
+                for candidate_id, _ in candidates
+            ]
+
+        with (
+            patch.object(ranker, DATASET_PRIOR_NLL, side_effect=score),
+            patch.object(reranker_module, "_is_main_process", return_value=False),
+        ):
+            first = getattr(ranker, PREPARE_ONLINE_PRIOR)(
+                first_run, 2, "prefix", [{"id": "example"}], "ir",
+                "dataset_image_online", 2,
+            )
+            second = getattr(ranker, PREPARE_ONLINE_PRIOR)(
+                second_run, 2, "prefix", [{"id": "example"}], "ir",
+                "dataset_image_online", 2,
+            )
+
+        self.assertIs(first, second)
+        self.assertEqual(
+            first,
+            {
+                prior_cache.candidate_key("a"): 1.0,
+                prior_cache.candidate_key("b"): 2.0,
+                prior_cache.candidate_key("c"): 3.0,
+            },
+        )
+        self.assertEqual(score_calls, [["a", "b"], ["c"]])
+        report = ranker._caption_prior_online_report
+        self.assertEqual(report["candidate_occurrences"], 6)
+        self.assertEqual(report["unique_candidates"], 3)
+        self.assertEqual(report["computed_candidates"], 3)
+        self.assertEqual(report["reused_candidates"], 3)
+        self.assertEqual(report["cache_hit_rate"], 0.5)
+        self.assertEqual(
+            ranker.prior_cache_report["online_memoization"],
+            report,
+        )
+
+    def test_online_prior_merges_candidates_across_rank_packets(self):
+        key_a = prior_cache.candidate_key("a")
+        key_b = prior_cache.candidate_key("b")
+        key_c = prior_cache.candidate_key("c")
+        candidates, occurrences = (
+            reranker_module.Reranker._merge_online_prior_candidate_packets([
+                {
+                    "error": None,
+                    "signature": "same",
+                    "occurrences": 3,
+                    "candidates": [(key_a, "a"), (key_b, "b")],
+                },
+                {
+                    "error": None,
+                    "signature": "same",
+                    "occurrences": 2,
+                    "candidates": [(key_b, "b"), (key_c, "c")],
+                },
+            ])
+        )
+        self.assertEqual(occurrences, 5)
+        self.assertEqual(candidates, sorted([
+            (key_a, "a"), (key_b, "b"), (key_c, "c"),
+        ]))
+        with self.assertRaisesRegex(ValueError, "configuration"):
+            reranker_module.Reranker._merge_online_prior_candidate_packets([
+                {
+                    "error": None, "signature": "left", "occurrences": 1,
+                    "candidates": [(key_a, "a")],
+                },
+                {
+                    "error": None, "signature": "right", "occurrences": 1,
+                    "candidates": [(key_b, "b")],
+                },
+            ])
+
+    def test_online_prior_partitions_unique_candidates_across_ranks(self):
+        ranker = self.ranker()
+        ranker.text_map = {"a": "target-a", "b": "target-b"}
+        ranker._caption_prior_texts = dict(ranker.text_map)
+        key_a = prior_cache.candidate_key("a")
+        key_b = prior_cache.candidate_key("b")
+        candidates = [(key_a, "a"), (key_b, "b")]
+        score = Mock(return_value=[2.0])
+
+        def gather(packet):
+            return [
+                {"error": None, "entries": [(key_a, 1.0)], "seconds": 0.25},
+                packet,
+            ]
+
+        with (
+            patch.object(reranker_module.dist, "is_available", return_value=True),
+            patch.object(reranker_module.dist, "is_initialized", return_value=True),
+            patch.object(reranker_module.dist, "get_rank", return_value=1),
+            patch.object(reranker_module.dist, "get_world_size", return_value=2),
+            patch.object(ranker, DATASET_PRIOR_NLL, score),
+            patch.object(ranker, "_exchange_online_prior_packets", side_effect=gather),
+        ):
+            scores, seconds = ranker._score_online_prior_candidates(
+                candidates, "prefix", [{"id": "example"}], "ir", 1,
+            )
+
+        self.assertEqual(scores, {key_a: 1.0, key_b: 2.0})
+        self.assertEqual(seconds, 0.25)
+        self.assertEqual(
+            score.call_args.args[0],
+            [("b", "target-b")],
+        )
+
+    def test_online_prior_collective_error_fails_every_rank(self):
+        ranker = self.ranker()
+        ranker.text_map = {"a": "target-a"}
+        ranker._caption_prior_texts = dict(ranker.text_map)
+        key_a = prior_cache.candidate_key("a")
+
+        def gather(packet):
+            return [
+                {
+                    "error": "rank 0: RuntimeError: failed",
+                    "entries": [],
+                    "seconds": 0.1,
+                },
+                packet,
+            ]
+
+        with (
+            patch.object(reranker_module.dist, "is_available", return_value=True),
+            patch.object(reranker_module.dist, "is_initialized", return_value=True),
+            patch.object(reranker_module.dist, "get_rank", return_value=1),
+            patch.object(reranker_module.dist, "get_world_size", return_value=2),
+            patch.object(ranker, DATASET_PRIOR_NLL, return_value=[1.0]),
+            patch.object(ranker, "_exchange_online_prior_packets", side_effect=gather),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "rank 0"):
+                ranker._score_online_prior_candidates(
+                    [(key_a, "a")], "prefix", [{"id": "example"}], "ir", 1,
+                )
+
+    def test_online_prior_rejects_candidate_text_changed_after_prepare(self):
+        ranker = self.ranker()
+        ranker.text_map = {"a": "new target"}
+        ranker._caption_prior_texts = {"a": "prepared target"}
+        key_a = prior_cache.candidate_key("a")
+        with patch.object(
+            ranker,
+            "_exchange_online_prior_packets",
+            side_effect=lambda packet: [packet],
+        ):
+            with self.assertRaisesRegex(RuntimeError, "differs from the prepared snapshot"):
+                ranker._score_online_prior_candidates(
+                    [(key_a, "a")], "prefix", [{"id": "example"}], "ir", 1,
+                )
+
+    def test_caption_rerank_uses_online_memo_when_context_is_supplied(self):
+        ranker = self.ranker()
+        ranker.query_type = "image"
+        ranker._caption_prior_mode = "dataset_image_online"
+        ranker._caption_prior_template = "prefix"
+        ranker._caption_prior_examples = [{"id": "example"}]
+        search_args = SimpleNamespace(
+            modify_type="modify_single",
+            use_rerank_prior_cache=False,
+            rerank_prior_mode="dataset_image_online",
+            rerank_prior_cache_dir=None,
+            ranker_llava_image_mode=None,
+        )
+        online_scores = {prior_cache.candidate_key("a"): 1.0}
+        with (
+            patch.object(ranker, "_caption_template", return_value="prefix"),
+            patch.object(
+                ranker,
+                PREPARE_ONLINE_PRIOR,
+                return_value=online_scores,
+            ) as prepare,
+            patch.object(ranker, BATCH_RERANK, return_value={}) as batch_rerank,
+        ):
+            ranker.caption_generation_rerank(
+                {"query": {"a": 1.0}},
+                "pointwise",
+                1,
+                SimpleNamespace(reps_loc="after_pad"),
+                SimpleNamespace(task_type="ir", fp16=False),
+                SimpleNamespace(model_name_or_path="ranker"),
+                search_args,
+                distributed_context=SimpleNamespace(is_distributed=True),
+            )
+
+        prepare.assert_called_once()
+        self.assertEqual(batch_rerank.call_args.kwargs["prior_scores"], online_scores)
+        self.assertIsNone(batch_rerank.call_args.kwargs["prior_scorer"])
+
+    def test_adaptive_dispatch_passes_distributed_context_to_caption_rerank(self):
+        ranker = Mock()
+        ranker.caption_generation_rerank.return_value = {}
+        context = SimpleNamespace(is_distributed=True, is_main=True)
+        args = SimpleNamespace(
+            rerank_batch_size=1,
+            rerank_template="caption_generation",
+            modify_type="modify_single",
+            use_rerank_prior_cache=False,
+            rerank_prior_cache_dir=None,
+            rerank_prior_mode="dataset_image_online",
+            ranker_llava_image_mode=None,
+            rerank_type="pointwise",
+            rerank_num=2,
+        )
+        adaptive._dispatch_stage3_rerank(
+            ranker,
+            {},
+            args,
+            SimpleNamespace(),
+            SimpleNamespace(),
+            SimpleNamespace(),
+            distributed_context=context,
+        )
+        self.assertIs(
+            ranker.caption_generation_rerank.call_args.kwargs["distributed_context"],
+            context,
+        )
 
     def test_prior_metadata_keeps_legacy_text_only_shape(self):
         model = SimpleNamespace(

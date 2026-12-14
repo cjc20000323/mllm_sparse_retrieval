@@ -182,6 +182,9 @@ def multi_scorer_configuration(args, *, include_rankers=True) -> dict[str, Any]:
         "stage2_scorer", "stage2_scorers",
         "ranker_model_name_or_path", "ranker_model_name_or_paths",
     }
+    if not getattr(args, "view_probability_mass_include_crossing", False):
+        # Preserve historical comparison output paths when the option is off.
+        ignored.add("view_probability_mass_include_crossing")
     if getattr(args, "rerank_prior_mode", "text_only") == "text_only":
         ignored.update({
             "rerank_prior_mode",
@@ -332,6 +335,12 @@ def arguments(argv=None):
     parser.add_argument("--stage2-depth", default=20, type=int,
                         help="three_stage second-stage depth; ignored by mean_first, which reranks RERANK_NUM.")
     parser.add_argument("--view-probability-mass-threshold", default=0.95, type=float)
+    parser.add_argument(
+        "--view-probability-mass-include-crossing",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Keep the first view whose cumulative probability exceeds the threshold, then stop.",
+    )
     parser.add_argument("--view-selection-mode", choices=VIEW_SELECTION_MODES, default="probability_mass",
                         help="probability_mass selects a cumulative-probability prefix; "
                              "all encodes all ten hierarchical A-J views")
@@ -1282,7 +1291,9 @@ def select_views(args, model, processor, identity, *, prepare):
     import three_stage_retrieval_pipeline_adaptive_views as api
 
     options = views.AdaptiveViewArguments(
-        view_probability_mass=True, view_probability_mass_threshold=args.view_probability_mass_threshold,
+        view_probability_mass=True,
+        view_probability_mass_threshold=args.view_probability_mass_threshold,
+        view_probability_mass_include_crossing=args.view_probability_mass_include_crossing,
         view_selection_pmi=args.view_selection_pmi, view_pmi_prior_prompt_mode=args.view_pmi_prior_prompt_mode,
         view_selection_hierarchical=args.use_hierarchical_views, view_example_max_tokens=args.view_example_max_tokens,
         view_selection_rounds=args.view_selection_rounds, view_selection_seed=args.view_selection_seed,
@@ -1331,6 +1342,7 @@ def select_views(args, model, processor, identity, *, prepare):
             view_selection_sampling_policy=options.view_selection_sampling_policy,
             view_selection_hierarchical=args.use_hierarchical_views, view_probability_mass=True,
             view_probability_mass_threshold=args.view_probability_mass_threshold,
+            view_probability_mass_include_crossing=args.view_probability_mass_include_crossing,
         )
         views.require_equal(selection["sampling"], sampling, "View selection sampling")
         strategy.report(selection, reused=True)

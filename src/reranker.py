@@ -18,8 +18,8 @@ from rerank_batching import (
 )
 from rerank_prior_cache import (
     DATASET_IMAGE_PRIOR_MODES, PRIOR_MODE_DATASET_IMAGE_PRECOMPUTED,
-    PRIOR_MODE_TEXT_ONLY,
-    candidate_key, load_or_build_prior_cache, prior_metadata,
+    PRIOR_MODE_DATASET_IMAGE_ONLINE, PRIOR_MODE_TEXT_ONLY,
+    candidate_key, fingerprint, load_or_build_prior_cache, prior_metadata,
     validate_prior_cache_options, validate_rerank_prior_options,
 )
 
@@ -264,8 +264,10 @@ class Reranker:
 
     @staticmethod
     def _read_image(source):
+        from image_utils import palette_safe_rgb
+
         if isinstance(source, Image.Image):
-            return source.convert('RGB')
+            return palette_safe_rgb(source)
         if isinstance(source, dict):
             if source.get('bytes') is not None:
                 source = BytesIO(source['bytes'])
@@ -274,7 +276,7 @@ class Reranker:
         elif isinstance(source, (bytes, bytearray, memoryview)):
             source = BytesIO(bytes(source))
         with Image.open(source) as image:
-            return image.convert('RGB').copy()
+            return palette_safe_rgb(image).copy()
 
     def _ir_image_path(self, image_id):
         base = Path(path_prefix) / 'data' / self.data_name
@@ -752,6 +754,294 @@ class Reranker:
             candidates, template, examples, task_type, batch_size,
         )
 
+    @staticmethod
+    def _ranked_rerank_candidates(run, rerank_num):
+        if isinstance(run, dict) and isinstance(run.get('docs'), dict):
+            run = run['docs']
+        return sorted(run, key=run.get, reverse=True)[:max(0, int(rerank_num))]
+
+    def _online_prior_signature(self, template, examples, task_type, prior_mode):
+        report = getattr(self, 'prior_cache_report', None)
+        manifest = (
+            report.get('example_manifest')
+            if isinstance(report, dict)
+            else None
+        )
+        if manifest is None:
+            manifest = self._dataset_image_prior_manifest(examples, task_type)
+        return fingerprint({
+            'template': template,
+            'task_type': task_type,
+            'prior_mode': prior_mode,
+            'scoring': (
+                report.get('scoring')
+                if isinstance(report, dict)
+                else None
+            ),
+            'example_manifest': manifest,
+        })
+
+    def _online_prior_candidate_packet(self, fusion_run, rerank_num, signature):
+        try:
+            occurrences = 0
+            unique = {}
+            for _, run in fusion_run.items():
+                candidates = self._ranked_rerank_candidates(run, rerank_num)
+                occurrences += len(candidates)
+                for candidate_id in candidates:
+                    key = candidate_key(candidate_id)
+                    unique.setdefault(key, candidate_id)
+            return {
+                'error': None,
+                'signature': signature,
+                'occurrences': occurrences,
+                'candidates': sorted(unique.items(), key=lambda item: item[0]),
+            }
+        except Exception as exc:
+            return {
+                'error': f'{type(exc).__name__}: {exc}',
+                'signature': signature,
+                'occurrences': 0,
+                'candidates': [],
+            }
+
+    @staticmethod
+    def _exchange_online_prior_packets(packet):
+        if not (dist.is_available() and dist.is_initialized()):
+            return [packet]
+        gathered = [None] * dist.get_world_size()
+        dist.all_gather_object(gathered, packet)
+        return gathered
+
+    @staticmethod
+    def _merge_online_prior_candidate_packets(packets):
+        errors = [
+            packet.get('error')
+            for packet in packets
+            if isinstance(packet, dict) and packet.get('error') is not None
+        ]
+        if errors:
+            raise RuntimeError(
+                'Dataset-image online prior candidate collection failed: '
+                + '; '.join(errors)
+            )
+        if not all(isinstance(packet, dict) for packet in packets):
+            raise RuntimeError(
+                'Dataset-image online prior candidate collection returned an invalid packet'
+            )
+        signatures = {packet.get('signature') for packet in packets}
+        if len(signatures) != 1 or None in signatures:
+            raise ValueError(
+                'Ranks disagree about the dataset-image online prior configuration'
+            )
+        unique = {}
+        occurrences = 0
+        for packet in packets:
+            occurrences += int(packet['occurrences'])
+            for key, candidate_id in packet['candidates']:
+                if key in unique and candidate_key(unique[key]) != key:
+                    raise ValueError(
+                        'Dataset-image online prior candidate keys disagree across ranks'
+                    )
+                unique.setdefault(key, candidate_id)
+        return sorted(unique.items(), key=lambda item: item[0]), occurrences
+
+    def _score_online_prior_candidates(
+        self,
+        candidates,
+        template,
+        examples,
+        task_type,
+        batch_size,
+    ):
+        if dist.is_available() and dist.is_initialized():
+            rank = dist.get_rank()
+            world_size = dist.get_world_size()
+        else:
+            rank = 0
+            world_size = 1
+        assigned = candidates[rank::world_size]
+        started = time.perf_counter()
+        entries = []
+        error = None
+        try:
+            for start in range(0, len(assigned), batch_size):
+                batch = assigned[start:start + batch_size]
+                prior_texts = getattr(self, '_caption_prior_texts', {})
+                current = []
+                for key, candidate_id in batch:
+                    if candidate_id not in self.text_map:
+                        raise ValueError(
+                            f'Missing corpus text for dataset-image prior candidate {candidate_id!r}'
+                        )
+                    candidate_text = self.text_map[candidate_id]
+                    if not isinstance(candidate_text, str) or not candidate_text.strip():
+                        raise ValueError(
+                            f'Dataset-image prior candidate {candidate_id!r} has empty text'
+                        )
+                    expected = prior_texts.get(candidate_id)
+                    if expected is not None and expected != candidate_text:
+                        raise ValueError(
+                            'Dataset-image prior candidate text differs from the prepared snapshot'
+                        )
+                    current.append((candidate_id, candidate_text))
+                values = self._dataset_image_prior_nll(
+                    current, template, examples, task_type, batch_size,
+                )
+                if len(values) != len(batch):
+                    raise ValueError(
+                        'Dataset-image prior must return one NLL per online candidate'
+                    )
+                for (key, _), value in zip(batch, values):
+                    if (
+                        isinstance(value, bool)
+                        or not isinstance(value, (int, float))
+                        or not math.isfinite(value)
+                    ):
+                        raise ValueError(
+                            f'Dataset-image prior returned an invalid NLL for {key!r}'
+                        )
+                    entries.append((key, float(value)))
+        except Exception as exc:
+            error = f'rank {rank}: {type(exc).__name__}: {exc}'
+        packet = {
+            'error': error,
+            'entries': entries,
+            'seconds': time.perf_counter() - started,
+        }
+        packets = self._exchange_online_prior_packets(packet)
+        failures = [
+            item.get('error')
+            for item in packets
+            if isinstance(item, dict) and item.get('error') is not None
+        ]
+        if failures:
+            raise RuntimeError(
+                'Dataset-image online prior scoring failed: ' + '; '.join(failures)
+            )
+        if not all(isinstance(item, dict) for item in packets):
+            raise RuntimeError('Dataset-image online prior scoring returned an invalid packet')
+        scores = {}
+        for item in packets:
+            for key, value in item['entries']:
+                if key in scores:
+                    raise ValueError(
+                        f'Dataset-image online prior scored candidate more than once: {key}'
+                    )
+                scores[key] = float(value)
+        expected = {key for key, _ in candidates}
+        if set(scores) != expected:
+            missing = len(expected - set(scores))
+            unexpected = len(set(scores) - expected)
+            raise RuntimeError(
+                'Dataset-image online prior score coverage mismatch: '
+                f'missing={missing}, unexpected={unexpected}'
+            )
+        seconds = max(float(item['seconds']) for item in packets)
+        del packets
+        return scores, seconds
+
+    def _prepare_online_dataset_image_prior_scores(
+        self,
+        fusion_run,
+        rerank_num,
+        template,
+        examples,
+        task_type,
+        prior_mode,
+        batch_size,
+    ):
+        try:
+            signature = self._online_prior_signature(
+                template, examples, task_type, prior_mode,
+            )
+            packet = self._online_prior_candidate_packet(
+                fusion_run, rerank_num, signature,
+            )
+        except Exception as exc:
+            signature = None
+            packet = {
+                'error': f'{type(exc).__name__}: {exc}',
+                'signature': signature,
+                'occurrences': 0,
+                'candidates': [],
+            }
+        if getattr(self, '_caption_prior_online_signature', None) != signature:
+            self._caption_prior_online_scores = {}
+            self._caption_prior_online_report = None
+        self._caption_prior_online_signature = signature
+        packets = self._exchange_online_prior_packets(packet)
+        world_size = len(packets)
+        candidates, occurrence_count = self._merge_online_prior_candidate_packets(
+            packets,
+        )
+        del packets
+        cache = getattr(self, '_caption_prior_online_scores', None)
+        if not isinstance(cache, dict):
+            cache = {}
+        missing = [
+            (key, candidate_id)
+            for key, candidate_id in candidates
+            if key not in cache
+        ]
+        computed, score_seconds = self._score_online_prior_candidates(
+            missing, template, examples, task_type, batch_size,
+        )
+        cache.update(computed)
+        self._caption_prior_online_scores = cache
+        previous = getattr(self, '_caption_prior_online_report', None)
+        if not isinstance(previous, dict):
+            previous = {}
+        total_occurrences = (
+            int(previous.get('candidate_occurrences', 0)) + occurrence_count
+        )
+        total_computed = (
+            int(previous.get('computed_candidates', 0)) + len(missing)
+        )
+        total_seconds = (
+            float(previous.get('score_seconds', 0.0)) + score_seconds
+        )
+        reused = total_occurrences - len(cache)
+        if reused < 0:
+            raise ValueError(
+                'Dataset-image online prior cache contains candidates not seen in this run'
+            )
+        report = {
+            'scope': (
+                'global_run'
+                if dist.is_available()
+                and dist.is_initialized()
+                and dist.get_world_size() > 1
+                else 'run'
+            ),
+            'world_size': world_size,
+            'candidate_occurrences': total_occurrences,
+            'unique_candidates': len(cache),
+            'computed_candidates': total_computed,
+            'reused_candidates': reused,
+            'cache_hit_rate': (
+                reused / total_occurrences if total_occurrences else 0.0
+            ),
+            'score_seconds': total_seconds,
+            'time_unit': 'seconds',
+        }
+        self._caption_prior_online_report = report
+        prior_report = getattr(self, 'prior_cache_report', None)
+        if isinstance(prior_report, dict):
+            prior_report['online_memoization'] = dict(report)
+        if _is_main_process():
+            print(
+                '[prior-online-memo] '
+                f"scope={report['scope']} world_size={report['world_size']} "
+                f"occurrences={report['candidate_occurrences']} "
+                f"unique={report['unique_candidates']} "
+                f"computed={report['computed_candidates']} "
+                f"reused={report['reused_candidates']} "
+                f"score_seconds={report['score_seconds']:.3f}",
+                flush=True,
+            )
+        return cache
+
     def _batch_rerank(self, fusion_run, task_type, template, batch_size, prompt_type,
                       data_args, *, rerank_num, caption=False, modify_type='no', log_likelihood=False,
                       progress_observer=None, prior_scores=None,
@@ -766,7 +1056,7 @@ class Reranker:
         result = {}
         for query_id, run in _stage3_query_progress(fusion_run.items(), progress_observer):
             run = run['docs'] if isinstance(run.get('docs'), dict) else run
-            candidates = sorted(run, key=run.get, reverse=True)[:max(0, int(rerank_num))]
+            candidates = self._ranked_rerank_candidates(run, rerank_num)
             if not candidates:
                 result[query_id] = {}
                 continue
@@ -1522,6 +1812,10 @@ class Reranker:
         self._caption_prior_texts = dict(self.text_map)
         self._caption_prior_mode = prior_mode
         self._caption_prior_examples = selected_examples
+        if prior_mode == PRIOR_MODE_DATASET_IMAGE_ONLINE and not enabled:
+            self._caption_prior_online_scores = {}
+            self._caption_prior_online_signature = None
+            self._caption_prior_online_report = None
         self.prior_cache_report['prepare_seconds'] = time.perf_counter() - prepare_started
         if prior_mode != PRIOR_MODE_TEXT_ONLY:
             self.prior_cache_report.update(
@@ -1535,14 +1829,15 @@ class Reranker:
         if not enabled and prior_mode != PRIOR_MODE_TEXT_ONLY and _is_main_process():
             print(
                 f"[prior-online] examples={example_sampling['actual_count']} "
-                f"candidates={len(candidates)} mode={prior_mode}",
+                f"corpus_candidates={len(candidates)} mode={prior_mode}",
                 flush=True,
             )
         return self.prior_cache_report
 
     def caption_generation_rerank(self, fusion_run, rerank_type, rerank_num, data_args, training_args, model_args,
                                   search_args, rerank_batch_size=1, rerank_prompt_type='caption_generation',
-                                  progress_observer=None, prior_cache_prepared=False):
+                                  progress_observer=None, prior_cache_prepared=False,
+                                  distributed_context=None):
         from qwen_vl_prompts import is_native_qwen_model
         if (is_native_qwen_model(getattr(self, 'model', None)) or any(name in model_args.model_name_or_path for name in ('Qwen2-VL-', 'Qwen2.5-VL-', 'Qwen3-VL-'))) and rerank_type != 'pointwise':
             raise ValueError('Qwen listwise reranking has no implemented scoring definition')
@@ -1552,6 +1847,7 @@ class Reranker:
                                       training_args.task_type, self.query_type, rerank_type)
         prior_scores = None
         prior_scorer = None
+        typed_examples = None
         if prior_mode == PRIOR_MODE_TEXT_ONLY:
             if getattr(search_args, 'use_rerank_prior_cache', False):
                 validate_prior_cache_options(True, search_args.modify_type, rerank_prompt_type,
@@ -1586,6 +1882,20 @@ class Reranker:
                     rerank_batch_size,
                 )
         with torch.no_grad(), torch.amp.autocast("cuda") if training_args.fp16 else nullcontext():
+            if (
+                prior_mode == PRIOR_MODE_DATASET_IMAGE_ONLINE
+                and distributed_context is not None
+            ):
+                prior_scores = self._prepare_online_dataset_image_prior_scores(
+                    fusion_run,
+                    rerank_num,
+                    template,
+                    cast(list[dict[str, Any]], typed_examples),
+                    training_args.task_type,
+                    prior_mode,
+                    rerank_batch_size,
+                )
+                prior_scorer = None
             return self._batch_rerank(
                 fusion_run, training_args.task_type, template,
                 rerank_batch_size, rerank_prompt_type, data_args,

@@ -961,11 +961,18 @@ def run_encode(model_args, data, training, options, *, selection_strategy=None):
                                              view_selection_hierarchical=candidate_mode is not None,
                                              view_example_mode=options.view_example_mode,
                                               view_example_max_tokens=options.view_example_max_tokens,
+                                              view_probability_mass_include_crossing=getattr(
+                                                  options, "view_probability_mass_include_crossing", False,
+                                              ),
                                               allow_legacy_probability_mass_source=mass_mode, view_selection_token_variants=getattr(options, "view_selection_token_variants", False), view_selection_prefix_tokens=getattr(options, "view_selection_prefix_tokens", False))
             if mass_mode:
                 if options.view_selection_split and options.view_selection_split != selection.get("selection_split"):
                     raise ValueError("Probability source split differs from VIEW_SELECTION_SPLIT")
-                selection = probability_mass.derive(selection, options.view_probability_mass_threshold)
+                selection = probability_mass.derive(
+                    selection,
+                    options.view_probability_mass_threshold,
+                    getattr(options, "view_probability_mass_include_crossing", False),
+                )
             else:
                 probability_mass.validate_requested(selection, False)
             if selection.get(option_shuffle.FIELD) is not None:
@@ -1178,7 +1185,10 @@ def run_encode(model_args, data, training, options, *, selection_strategy=None):
 def _query_encoding_settings(args, api, selection, *, eol_type, calculate_type, sparse_manual):
     """Use the same locked-selection metadata for query caches and reuse validation."""
     probability_mass.validate_requested(selection, getattr(args, "view_probability_mass", None),
-                                        getattr(args, "view_probability_mass_threshold", None))
+                                        getattr(args, "view_probability_mass_threshold", None),
+                                        include_crossing=getattr(
+                                            args, "view_probability_mass_include_crossing", None,
+                                        ))
     settings = api._qwen_encoding_settings(args, eol_type, calculate_type, sparse_manual)
     view_position_mode = normalize_view_position_mode(
         getattr(args, "view_position_mode", DEFAULT_VIEW_POSITION_MODE)
@@ -1324,7 +1334,10 @@ def preflight(args, api, *, mark_output=True):
     if lens.enabled(args) and views.is_overlap_selection(selection):
         raise ValueError("LENS does not support overlap selections")
     probability_mass.validate_requested(selection, getattr(args, "view_probability_mass", None),
-                                        getattr(args, "view_probability_mass_threshold", None))
+                                        getattr(args, "view_probability_mass_threshold", None),
+                                        include_crossing=getattr(
+                                            args, "view_probability_mass_include_crossing", None,
+                                        ))
     shuffle = selection.get(option_shuffle.FIELD)
     requested_run = getattr(args,"view_selection_run_id",None)
     if requested_run and (shuffle is None or shuffle["run_id"] != option_shuffle.validate_run_id(requested_run)):

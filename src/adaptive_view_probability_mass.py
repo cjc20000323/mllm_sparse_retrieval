@@ -25,19 +25,36 @@ def enabled(options):
         raise ValueError("Cumulative probability selection and overlap are mutually exclusive; disable overlap")
     if use:
         threshold = getattr(options, "view_probability_mass_threshold", None)
-        configuration(DEFAULT_THRESHOLD if threshold is None else threshold)
+        configuration(
+            DEFAULT_THRESHOLD if threshold is None else threshold,
+            getattr(options, "view_probability_mass_include_crossing", False),
+        )
     return use
 
 
-def configuration(threshold=DEFAULT_THRESHOLD):
+def configuration(threshold=DEFAULT_THRESHOLD, include_crossing=False):
     if isinstance(threshold, bool):
         raise ValueError("VIEW_PROBABILITY_MASS_THRESHOLD must be a finite number in [0, 1]")
+    if not isinstance(include_crossing, bool):
+        raise ValueError("Include crossing view must be a boolean")
     try:
         threshold = float(threshold)
     except (TypeError, ValueError) as exc:
         raise ValueError("VIEW_PROBABILITY_MASS_THRESHOLD must be a finite number in [0, 1]") from exc
     if not math.isfinite(threshold) or not 0 <= threshold <= 1:
         raise ValueError("VIEW_PROBABILITY_MASS_THRESHOLD must be a finite number in [0, 1]")
+    if include_crossing:
+        return dict(
+            strategy=STRATEGY,
+            version=3,
+            threshold=threshold,
+            comparison="gt",
+            tolerance=TOLERANCE,
+            minimum_selected_count=1,
+            include_crossing=True,
+        )
+    # Keep the established configuration byte-for-byte identical when the
+    # option is disabled so existing selections and artifact fingerprints reuse.
     return dict(strategy=STRATEGY, version=2, threshold=threshold, comparison="le", tolerance=TOLERANCE,
                 minimum_selected_count=1)
 
@@ -63,8 +80,9 @@ def require_current_rule(selection):
     if is_legacy_selection(selection):
         import adaptive_views as views
         raise views.IncompatibleViewSelectionError(
-            "Legacy cumulative probability rule v1 retains the crossing view; current v2 stops before it "
-            "(minimum one view). Re-encode the corpus and rebuild its index. To reuse probabilities only, "
+            "Legacy cumulative probability rule v1 retains the crossing view; default rule v2 stops before it "
+            "(minimum one view), while v3 retains it when include_crossing is enabled. "
+            "Re-encode the corpus and rebuild its index. To reuse probabilities only, "
             "pass the old JSON as VIEW_SELECTION_FILE with USE_VIEW_PROBABILITY_MASS=true when encoding; "
             "the corrected selection is saved separately. Do not rename old artifacts.")
 
@@ -87,14 +105,14 @@ def _select(pool, scores, config):
             chosen.append(index)
         rows.append(dict(rank=rank, label=pool[index]["label"], aspect=pool[index]["aspect"],
                          probability=scores[index], cumulative_probability=cumulative, selected=not stop))
-        if config["version"] == 1 and exceeds:
+        if config["version"] in (1, 3) and exceeds:
             stop = True
     return ([dict(label=pool[i]["label"], aspect=pool[i]["aspect"]) for i in chosen], rows,
             math.fsum(scores[i] for i in chosen))
 
 
-def select(pool, scores, threshold):
-    return _select(pool, scores, configuration(threshold))
+def select(pool, scores, threshold, include_crossing=False):
+    return _select(pool, scores, configuration(threshold, include_crossing))
 
 
 def probability_source(selection):
@@ -143,18 +161,22 @@ def _derive(source, config):
         selection_strategy=STRATEGY, probability_source_fingerprint=source["fingerprint"],
         probability_mass_configuration=config, selected=chosen,
         probability_mass_ranking=ranking, selected_probability_mass=cumulative, selected_count=len(chosen))
-    if config["version"] == 2:
-        result["minimum_one_fallback"] = (len(chosen) == 1 and config["threshold"] < 1
-                                          and _exceeds(cumulative, config["threshold"]))
+    if config["version"] in (2, 3):
+        result["minimum_one_fallback"] = (
+            config["version"] == 2
+            and len(chosen) == 1
+            and config["threshold"] < 1
+            and _exceeds(cumulative, config["threshold"])
+        )
     result["views_fingerprint"] = fingerprint(result)
     result["fingerprint"] = views.digest({key: value for key, value in result.items() if key != "fingerprint"})
     return result
 
 
-def derive(selection, threshold=DEFAULT_THRESHOLD):
+def derive(selection, threshold=DEFAULT_THRESHOLD, include_crossing=False):
     source = probability_source(selection)
     validate_probabilities(source)
-    return _derive(source, configuration(threshold))
+    return _derive(source, configuration(threshold, include_crossing))
 
 
 def validate_probabilities(selection):
@@ -185,7 +207,14 @@ def validate_selection(selection, *, allow_legacy_source=False):
     legacy = is_legacy_selection(selection)
     if legacy and not allow_legacy_source:
         require_current_rule(selection)
-    expected_config = _legacy_configuration(config.get("threshold")) if legacy else configuration(config.get("threshold"))
+    expected_config = (
+        _legacy_configuration(config.get("threshold"))
+        if legacy else
+        configuration(
+            config.get("threshold"),
+            config.get("include_crossing", False),
+        )
+    )
     views.require_equal(config, expected_config, "Cumulative probability strategy")
     validate_probabilities(selection)
     source = probability_source(selection)
@@ -202,19 +231,48 @@ def validate_selection(selection, *, allow_legacy_source=False):
     return len(expected["selected"])
 
 
-def validate_requested(selection, requested=None, threshold=None, *, allow_legacy_source=False):
+def validate_requested(
+    selection,
+    requested=None,
+    threshold=None,
+    *,
+    include_crossing=None,
+    allow_legacy_source=False,
+):
     if not (allow_legacy_source and requested is None and threshold is None):
         require_current_rule(selection)
     if requested is None:
-        if threshold is not None and is_selection(selection) and configuration(threshold) != selection.get(FIELD):
-            raise ValueError("Cumulative probability threshold differs from encoding; match VIEW_PROBABILITY_MASS_THRESHOLD")
+        if is_selection(selection) and (
+            threshold is not None or include_crossing is not None
+        ):
+            config = selection.get(FIELD, {})
+            expected = configuration(
+                config.get("threshold") if threshold is None else threshold,
+                (
+                    config.get("include_crossing", False)
+                    if include_crossing is None else include_crossing
+                ),
+            )
+            if expected != config:
+                raise ValueError(
+                    "Cumulative probability rule differs from encoding; "
+                    "match VIEW_PROBABILITY_MASS_THRESHOLD and "
+                    "VIEW_PROBABILITY_MASS_INCLUDE_CROSSING"
+                )
         return
     from dense_representation import boolean
     requested = boolean(requested)
     if requested != is_selection(selection):
         raise ValueError("Cumulative probability mode differs from the encoded selection; match USE_VIEW_PROBABILITY_MASS")
-    if requested and configuration(DEFAULT_THRESHOLD if threshold is None else threshold) != selection.get(FIELD):
-        raise ValueError("Cumulative probability threshold differs from encoding; match VIEW_PROBABILITY_MASS_THRESHOLD")
+    if requested and configuration(
+        DEFAULT_THRESHOLD if threshold is None else threshold,
+        False if include_crossing is None else include_crossing,
+    ) != selection.get(FIELD):
+        raise ValueError(
+            "Cumulative probability rule differs from encoding; "
+            "match VIEW_PROBABILITY_MASS_THRESHOLD and "
+            "VIEW_PROBABILITY_MASS_INCLUDE_CROSSING"
+        )
 
 
 def add_metadata(value, selection):
@@ -240,6 +298,7 @@ def log_selection(selection):
         return
     print(f"[adaptive probability mass] threshold={selection[FIELD]['threshold']} "
           f"rule_version={selection[FIELD]['version']} comparison={selection[FIELD]['comparison']} "
+          f"include_crossing={selection[FIELD].get('include_crossing', False)} "
           f"selected_count={len(selection['selected'])} cumulative_probability={selection['selected_probability_mass']:.12f} "
           f"minimum_one_fallback={selection.get('minimum_one_fallback', False)}", flush=True)
     rejected = next((row for row in selection["probability_mass_ranking"] if not row["selected"]), None)
@@ -257,10 +316,19 @@ class ProbabilityMassStrategy:
         enabled(options)
         self.options, self.model_args, self.data = options, model_args, data
         threshold = getattr(options, "view_probability_mass_threshold", None)
-        self.configuration = configuration(DEFAULT_THRESHOLD if threshold is None else threshold)
+        self.threshold = DEFAULT_THRESHOLD if threshold is None else threshold
+        self.include_crossing = bool(
+            getattr(options, "view_probability_mass_include_crossing", False)
+        )
+        self.configuration = configuration(self.threshold, self.include_crossing)
 
     def validate(self, selection, *, inherit=False):
-        validate_requested(selection, True, self.configuration["threshold"])
+        validate_requested(
+            selection,
+            True,
+            self.configuration["threshold"],
+            include_crossing=self.include_crossing,
+        )
         validate_selection(selection)
 
     def report(self, selection, *, reused=False):
@@ -292,7 +360,11 @@ class ProbabilityMassStrategy:
             views.atomic_json(path.with_name("view_pool.json"), source["pool"])
             if shuffle is not None:
                 views.atomic_json(path.with_name("option_mapping.json"), shuffle)
-        result = derive(source, self.configuration["threshold"])
+        result = derive(
+            source,
+            self.configuration["threshold"],
+            self.include_crossing,
+        )
         if report_path is not None:
             views.atomic_json(report_path, dict(configuration=self.configuration, source_file=str(path),
                 source_fingerprint=source["fingerprint"], ranking=result["probability_mass_ranking"],
