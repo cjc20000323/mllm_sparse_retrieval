@@ -2,9 +2,10 @@
 # This launcher keeps probability-mass PMI sampling corpus-only while also
 # supporting the all-view image-prior setup, which does not sample views.
 # NPU copy of three_stage_retrieval_pipeline_multiview.sh: keep every option in
-# sync with that launcher. Only the launcher (torchrun instead of DeepSpeed),
-# the NPU device variable and the server defaults differ. Original GPUS and
-# CUDA_VISIBLE_DEVICES spellings are accepted as compatibility aliases.
+# sync with that launcher. Only the accelerator launcher, NPU device variable
+# and server defaults differ. DeepSpeed is the default; torchrun remains an
+# explicit fallback. Original GPUS and CUDA_VISIBLE_DEVICES spellings are
+# accepted as compatibility aliases.
 VIEW_SELECTION_SAMPLING_POLICY="${VIEW_SELECTION_SAMPLING_POLICY:-corpus_multiround}"
 case "${VIEW_SELECTION_SAMPLING_POLICY}" in
     legacy|corpus_multiround|corpus_single_fixed|corpus_single_auto) ;;
@@ -28,20 +29,27 @@ STAGING_ROOT="${STAGING_ROOT-}"
 # Server conda environment with torch_npu.
 ENV_ROOT="${ENV_ROOT:-/home/chenjc/anaconda3/envs/mllm_retrieval}"
 PYTHON_BIN="${PYTHON_BIN:-$ENV_ROOT/bin/python}"
-# Single-job encode/prepare/all/search runs through torchrun when NPUS>1.
-# Batch mode runs each model/dataset task sequentially with all NPUs. NPUS is
-# the primary setting; GPUS is accepted for original-launcher compatibility.
+# Single-job encode/prepare/all/search runs through DeepSpeed when NPUS>1.
+# Batch mode runs each model/dataset task sequentially with all NPUs. Set
+# LAUNCHER=torchrun to use the previously validated torchrun path instead.
+# NPUS is the primary setting; GPUS is accepted for original compatibility.
 if [[ -n "${NPUS:-}" && -n "${GPUS:-}" && "$NPUS" != "$GPUS" ]]; then
     echo "NPUS=${NPUS} conflicts with compatibility alias GPUS=${GPUS}." >&2
     exit 2
 fi
 NPUS="${NPUS:-${GPUS:-2}}"
 NUM_NODES="${NUM_NODES:-1}"
+LAUNCHER="${LAUNCHER:-deepspeed}"
+DEEPSPEED_BIN="${DEEPSPEED_BIN:-$(dirname -- "$PYTHON_BIN")/deepspeed}"
 TORCHRUN_BIN="${TORCHRUN_BIN:-$(dirname -- "$PYTHON_BIN")/torchrun}"
 MASTER_PORT="${MASTER_PORT:-29501}"
 
 [[ "${NPUS}" =~ ^[1-9][0-9]*$ ]] || { echo "NPUS must be a positive integer." >&2; exit 2; }
 [[ "${NUM_NODES}" =~ ^[1-9][0-9]*$ ]] || { echo "NUM_NODES must be a positive integer." >&2; exit 2; }
+case "$LAUNCHER" in
+    deepspeed|torchrun) ;;
+    *) echo "LAUNCHER must be deepspeed or torchrun." >&2; exit 2 ;;
+esac
 [[ "${MASTER_PORT}" =~ ^[1-9][0-9]{0,4}$ ]] && (( MASTER_PORT <= 65535 )) || {
     echo "MASTER_PORT must be an integer between 1 and 65535." >&2
     exit 2
@@ -71,6 +79,24 @@ if [[ -n "$visible_devices_value" ]]; then
     }
 fi
 
+selected_launcher_bin() {
+    if [[ "$LAUNCHER" == deepspeed ]]; then
+        printf '%s\n' "$DEEPSPEED_BIN"
+    else
+        printf '%s\n' "$TORCHRUN_BIN"
+    fi
+}
+
+require_selected_launcher() {
+    (( NPUS > 1 )) || return 0
+    local launcher_bin
+    launcher_bin="$(selected_launcher_bin)"
+    command -v "$launcher_bin" >/dev/null 2>&1 || {
+        echo "${LAUNCHER} executable not found: ${launcher_bin}" >&2
+        exit 2
+    }
+}
+
 # Batch examples: jobs run sequentially in one invocation, with every job using
 # all requested NPUs. Select any combination of the lists below.
 # DATASETS="flickr coco webqa"
@@ -83,13 +109,14 @@ fi
 # Multiple rankers for one retrieval job:
 # RANKER_MODEL_PATHS="<checkpoint-a> <checkpoint-b>" NPUS=2 ACTION=all \
 #     bash scripts/three_stage_retrieval_pipeline_multiview_npu.sh
-# NPUS=2 runs each batch job sequentially with two-NPU torchrun inference.
+# NPUS=2 runs each batch job sequentially with two-NPU DeepSpeed inference.
 # Datasets: flickr coco CUHK-PEDES ICFG-PEDES RSTPReid webqa remuq llava.
 # Families: qwen2 qwen25 qwen3 llava_llama llava_mistral.
 DATASETS="${DATASETS-}"
 MODEL_FAMILIES="${MODEL_FAMILIES-}"
 # Flickr/COCO batch directions: image, text, or both (the default with either list above set).
-# Dataset-image prior modes always run Flickr image->text only; IR_QUERY_TYPES cannot re-enable text->image.
+# Dataset-image prior modes support only IR image->text. For COCO batch runs the
+# launcher forces IR_QUERY_TYPES=image; text_only retains both directions.
 IR_QUERY_TYPES="${IR_QUERY_TYPES-}"
 CHECKPOINT_ROOT="${CHECKPOINT_ROOT-$DEPLOYMENT_ROOT/checkpoints}"
 # CHECKPOINT_ROOT defaults to the checkpoints directory next to the project.
@@ -256,6 +283,7 @@ esac
 # explicit overrides before launching Python.
 requested_sampling_policy="$VIEW_SELECTION_SAMPLING_POLICY"
 requested_selection_mode="$VIEW_SELECTION_MODE"
+requested_rerank_prior_mode="$RERANK_PRIOR_MODE"
 cli_args=("$@")
 argument_index=0
 while (( argument_index < ${#cli_args[@]} )); do
@@ -274,9 +302,30 @@ while (( argument_index < ${#cli_args[@]} )); do
         --view-selection-mode=*)
             requested_selection_mode="${argument#*=}"
             ;;
+        --rerank-prior-mode)
+            requested_rerank_prior_mode="${cli_args[next_index]-}"
+            ;;
+        --rerank-prior-mode=*)
+            requested_rerank_prior_mode="${argument#*=}"
+            ;;
     esac
     ((argument_index += 1))
 done
+requested_rerank_prior_mode="${requested_rerank_prior_mode,,}"
+case "$requested_rerank_prior_mode" in
+    dataset_image_precomputed|dataset_image_online)
+        if [[ "$batch_mode" == true ]]; then
+            case " ${DATASETS,,} " in
+                *" coco "*)
+                    if [[ "${IR_QUERY_TYPES,,}" == *text* ]]; then
+                        echo "Dataset-image prior modes support COCO image->text only; overriding IR_QUERY_TYPES='${IR_QUERY_TYPES}' with 'image'." >&2
+                    fi
+                    IR_QUERY_TYPES="image"
+                    ;;
+            esac
+        fi
+        ;;
+esac
 case "$requested_selection_mode" in
     all)
         [[ "$requested_sampling_policy" == legacy ]] || {
@@ -406,15 +455,10 @@ for selector in DATASETS MODEL_FAMILIES IR_QUERY_TYPES; do
     fi
 done
 if [[ "${batch_mode}" == true ]]; then
-    if (( NPUS > 1 )); then
-        command -v "$TORCHRUN_BIN" >/dev/null 2>&1 || {
-            echo "torchrun executable not found: ${TORCHRUN_BIN}" >&2
-            exit 2
-        }
-    fi
+    require_selected_launcher
     export DATASET QUERY_TYPE MODEL_FAMILY MODEL_PATH CHECKPOINT_ROOT
     export RANKER_FAMILY RANKER_FAMILIES RANKER_MODEL_PATH RANKER_MODEL_PATHS
-    export NPUS NUM_NODES TORCHRUN_BIN MASTER_PORT
+    export NPUS NUM_NODES LAUNCHER DEEPSPEED_BIN TORCHRUN_BIN MASTER_PORT
     exec "${PYTHON_BIN:-python}" -B src/three_stage_retrieval_pipeline_multiview_npu.py batch "$ACTION" \
         "${common_args[@]}" "$@"
 fi
@@ -466,19 +510,27 @@ if [[ "$rerank" == true && "$explicit_ranker_models" == false ]]; then
     fi
 fi
 
-LAUNCHER=("${PYTHON_BIN:-python}" -B)
+launch_command=("${PYTHON_BIN:-python}" -B)
 if (( NPUS > 1 )); then
-    command -v "$TORCHRUN_BIN" >/dev/null 2>&1 || {
-        echo "torchrun executable not found: ${TORCHRUN_BIN}" >&2
-        exit 2
-    }
-    LAUNCHER=(
-        "$TORCHRUN_BIN"
-        --nnodes="$NUM_NODES"
-        --nproc-per-node="$NPUS"
-        --master-port="$MASTER_PORT"
-    )
+    require_selected_launcher
+    if [[ "$LAUNCHER" == deepspeed ]]; then
+        launch_command=(
+            "$DEEPSPEED_BIN"
+            --num_gpus="$NPUS"
+            --num_nodes="$NUM_NODES"
+            --master_port="$MASTER_PORT"
+        )
+    else
+        launch_command=(
+            "$TORCHRUN_BIN"
+            --nnodes="$NUM_NODES"
+            --nproc-per-node="$NPUS"
+            --master-port="$MASTER_PORT"
+        )
+    fi
 fi
 export PYTHONDONTWRITEBYTECODE=1
-exec "${LAUNCHER[@]}" src/three_stage_retrieval_pipeline_multiview_npu.py "$ACTION" \
+printf 'Multiview launcher: backend=%s npus=%s nodes=%s master_port=%s\n' \
+    "$([[ "$NPUS" -gt 1 ]] && printf '%s' "$LAUNCHER" || printf 'python')" "$NPUS" "$NUM_NODES" "$MASTER_PORT" >&2
+exec "${launch_command[@]}" src/three_stage_retrieval_pipeline_multiview_npu.py "$ACTION" \
     "${single_args[@]}" "${common_args[@]}" "$@"

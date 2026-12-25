@@ -22,8 +22,14 @@ import subprocess
 import sys
 from tempfile import mkdtemp, TemporaryDirectory
 from time import perf_counter
+import traceback
 from types import SimpleNamespace
 from typing import Any, Callable, cast, TypeVar
+
+
+# Some torch_npu kernels require concrete shapes. Keep this eager pipeline out of
+# Dynamo's symbolic-shape path unless the caller explicitly opts back in.
+os.environ.setdefault("TORCH_COMPILE_DISABLE", "1")
 
 
 def _enable_ascend_npu():
@@ -40,6 +46,10 @@ def _enable_ascend_npu():
         ) from exc
     if not torch.npu.is_available():
         raise RuntimeError("No Ascend NPU is available to the current process.")
+    if os.environ.get("TORCH_COMPILE_DISABLE") == "1":
+        # Also cover launchers that imported torch before executing this entry.
+        import torch._dynamo
+        torch._dynamo.config.disable = True
     return torch, torch_npu, transfer_to_npu
 
 
@@ -788,11 +798,29 @@ def batch_worker_command(env, job_argv):
         raise ValueError("NPUS, NUM_NODES and MASTER_PORT must be integers") from exc
     if npus < 1 or nodes < 1 or not 1 <= master_port <= 65535:
         raise ValueError("Require positive NPUS/NUM_NODES and a valid MASTER_PORT")
+    launcher = str(env.get("LAUNCHER", "deepspeed")).lower()
+    if launcher not in {"deepspeed", "torchrun"}:
+        raise ValueError("LAUNCHER must be deepspeed or torchrun")
     script = str(Path(__file__).resolve())
     if npus == 1:
         return [sys.executable, "-B", script, *job_argv]
+    if launcher == "deepspeed":
+        deepspeed = str(
+            env.get("DEEPSPEED_BIN")
+            or Path(sys.executable).with_name("deepspeed")
+        )
+        if shutil.which(deepspeed) is None:
+            raise ValueError(f"deepspeed executable not found: {deepspeed}")
+        return [
+            deepspeed,
+            f"--num_gpus={npus}",
+            f"--num_nodes={nodes}",
+            f"--master_port={master_port}",
+            script,
+            *job_argv,
+        ]
     torchrun = str(env.get("TORCHRUN_BIN", "torchrun"))
-    if shutil.which(torchrun) is None and not Path(torchrun).is_file():
+    if shutil.which(torchrun) is None:
         raise ValueError(f"torchrun executable not found: {torchrun}")
     return [
         torchrun,
@@ -807,6 +835,9 @@ def batch_worker_command(env, job_argv):
 def run_batch(argv, env=None):
     env = os.environ if env is None else env
     jobs = batch_jobs(argv, env)
+    launcher = str(env.get("LAUNCHER", "deepspeed")).lower()
+    if launcher not in {"deepspeed", "torchrun"}:
+        raise ValueError("LAUNCHER must be deepspeed or torchrun")
     try:
         npus = int(env.get("NPUS", "1"))
         nodes = int(env.get("NUM_NODES", "1"))
@@ -817,7 +848,8 @@ def run_batch(argv, env=None):
 
     print(
         f"Multiview batch: jobs={len(jobs)} npus_per_job={npus} "
-        f"nodes={nodes}; jobs run sequentially",
+        f"nodes={nodes} launcher={launcher if npus > 1 else 'python'}; "
+        "jobs run sequentially",
         flush=True,
     )
 
@@ -835,7 +867,8 @@ def run_batch(argv, env=None):
             child_env.pop(name, None)
         command = batch_worker_command(env, job_argv)
         print(
-            f"Multiview batch start [{number}/{len(jobs)}] {label} npus={npus}",
+            f"Multiview batch start [{number}/{len(jobs)}] {label} "
+            f"npus={npus} launcher={launcher if npus > 1 else 'python'}",
             flush=True,
         )
         status = subprocess.run(command, env=child_env).returncode
@@ -2866,5 +2899,6 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
+        traceback.print_exc(file=sys.stderr)
         print(f"Multiview pipeline failed: {error}", file=sys.stderr)
         sys.exit(1)

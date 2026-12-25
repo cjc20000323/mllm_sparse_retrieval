@@ -1471,15 +1471,33 @@ class PriorValidationAndShellTests(unittest.TestCase):
         self.assertEqual(payload["source_records"][0]["id"], "infoseek:q1")
 
     def test_validation_rejects_wrong_template_and_task(self):
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "support only what_caption_generation"):
             prior_cache.validate_rerank_prior_options(
                 "dataset_image_online", "modify_single",
                 "detailed_caption_generation", "ir", "image",
             )
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "support only image-to-text IR and it2t"):
             prior_cache.validate_rerank_prior_options(
                 "dataset_image_online", "modify_single",
                 "what_caption_generation", "tbpr", "text",
+            )
+        with self.assertRaisesRegex(ValueError, "support only image-to-text IR and it2t"):
+            prior_cache.validate_rerank_prior_options(
+                "dataset_image_online", "no",
+                "what_caption_generation", "ir", "text",
+            )
+
+    def test_validation_reports_pointwise_and_modify_requirements_separately(self):
+        with self.assertRaisesRegex(ValueError, "require pointwise reranking"):
+            prior_cache.validate_rerank_prior_options(
+                "dataset_image_online", "modify_single",
+                "what_caption_generation", "ir", "image",
+                rerank_type="listwise",
+            )
+        with self.assertRaisesRegex(ValueError, "require modify_single scoring"):
+            prior_cache.validate_rerank_prior_options(
+                "dataset_image_online", "no",
+                "what_caption_generation", "ir", "image",
             )
 
     def test_shell_exposes_prior_controls(self):
@@ -1504,7 +1522,7 @@ class PriorValidationAndShellTests(unittest.TestCase):
         ):
             self.assertIn(value, script)
 
-    def test_image_prior_launcher_defaults_to_precomputed_mode(self):
+    def test_image_prior_launcher_defaults_to_generated_image_mode(self):
         script = (
             ROOT / "scripts" / "three_stage_retrieval_pipeline_multiview_image_prior.sh"
         ).read_text(encoding="utf-8")
@@ -1517,18 +1535,27 @@ class PriorValidationAndShellTests(unittest.TestCase):
             'QUERY_TYPE="${QUERY_TYPE:-image}"',
             'RERANK_TEMPLATE="${RERANK_TEMPLATE:-what_caption_generation}"',
             'MODIFY_TYPE="${MODIFY_TYPE:-modify_single}"',
-            'RERANK_PRIOR_MODE="${RERANK_PRIOR_MODE:-dataset_image_precomputed}"',
+            'RERANK_PRIOR_MODE="${RERANK_PRIOR_MODE:-generated_image_precomputed}"',
             'RERANK_PRIOR_EXAMPLE_MODE="${RERANK_PRIOR_EXAMPLE_MODE:-fixed}"',
             'RERANK_PRIOR_EXAMPLES="${RERANK_PRIOR_EXAMPLES:-2}"',
             'RERANK_PRIOR_EXAMPLE_MAX_TOKENS='
             '"${RERANK_PRIOR_EXAMPLE_MAX_TOKENS:-0}"',
             'RERANK_PRIOR_SEED="${RERANK_PRIOR_SEED:-42}"',
+            "generated_image_precomputed|generated_image_online|text_only)",
+            "dataset_image_precomputed|dataset_image_online)",
             'RERANK_PRIOR_SOURCE="${RERANK_PRIOR_SOURCE:-auto}"',
             'RERANK_PRIOR_SOURCE_LIMIT="${RERANK_PRIOR_SOURCE_LIMIT:-1000}"',
+            'target_launcher="three_stage_retrieval_pipeline_multiview_generated_image_prior.sh"',
+            'target_launcher="three_stage_retrieval_pipeline_multiview.sh"',
             'command -v "$DEEPSPEED_BIN"',
-            'exec bash "$SCRIPT_DIR/three_stage_retrieval_pipeline_multiview.sh" "$@"',
+            'exec bash "$SCRIPT_DIR/$target_launcher" "$@"',
         ):
             self.assertIn(value, script)
+        generated_route = script.split(
+            "generated_image_precomputed|generated_image_online|text_only)",
+            1,
+        )[1].split(";;", 1)[0]
+        self.assertNotIn("RERANK_PRIOR_SOURCE", generated_route)
 
     def test_image_prior_launcher_uses_all_views_mean_first(self):
         script = (

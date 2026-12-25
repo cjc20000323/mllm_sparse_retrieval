@@ -40,12 +40,15 @@ def validate_prior_cache_options(enabled, modify_type, template, task_type, quer
                                  rerank_type="pointwise"):
     if not enabled:
         return
-    if modify_type != "modify_single":
-        raise ValueError("--use_rerank_prior_cache requires --modify_type=modify_single")
+    if task_type != "it2t" and not (task_type == "ir" and query_type == "image"):
+        raise ValueError(
+            "Prior caching supports only the existing image-to-text and "
+            "image-text-to-text correction branches"
+        )
     if "caption_generation" not in template or rerank_type != "pointwise":
         raise ValueError("Prior caching requires pointwise caption_generation reranking")
-    if task_type != "it2t" and not (task_type == "ir" and query_type == "image"):
-        raise ValueError("Prior caching supports only the existing image-to-text and image-text-to-text correction branches")
+    if modify_type != "modify_single":
+        raise ValueError("--use_rerank_prior_cache requires --modify_type=modify_single")
 
 
 def validate_rerank_prior_options(mode, modify_type, template, task_type, query_type,
@@ -54,19 +57,19 @@ def validate_rerank_prior_options(mode, modify_type, template, task_type, query_
         raise ValueError(f"Unsupported rerank prior mode: {mode!r}")
     if mode == PRIOR_MODE_TEXT_ONLY:
         return
+    if task_type != "it2t" and not (task_type == "ir" and query_type == "image"):
+        raise ValueError(
+            "Dataset-image reranking priors support only image-to-text IR and it2t"
+        )
     if template not in DATASET_IMAGE_PRIOR_TEMPLATES:
         raise ValueError(
             "Dataset-image reranking priors support only what_caption_generation "
             "and caption_generation"
         )
-    if modify_type != "modify_single" or rerank_type != "pointwise":
-        raise ValueError(
-            "Dataset-image reranking priors require pointwise modify_single reranking"
-        )
-    if task_type != "it2t" and not (task_type == "ir" and query_type == "image"):
-        raise ValueError(
-            "Dataset-image reranking priors support only image-to-text IR and it2t"
-        )
+    if rerank_type != "pointwise":
+        raise ValueError("Dataset-image reranking priors require pointwise reranking")
+    if modify_type != "modify_single":
+        raise ValueError("Dataset-image reranking priors require modify_single scoring")
 
 
 def _json(value):

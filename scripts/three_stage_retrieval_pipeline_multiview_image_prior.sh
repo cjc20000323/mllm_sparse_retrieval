@@ -14,18 +14,17 @@ export STOP_AFTER_STAGE2=false
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/view_selection_sampling_policy.sh"
 
-# Dataset-image prior defaults for the shared server layout. DATA_ROOT,
-# CHECKPOINT_ROOT and the cache location retain the main script defaults.
-# Example override:
-# DATASETS="flickr llava remuq" MODEL_FAMILIES="qwen25" \
+# The default generated-image prior route uses the GPU generated-image entry.
+# Explicit dataset_image_* modes retain compatibility with the original entry.
+# Generated-prior example overrides:
+# DATASETS="flickr coco llava remuq" MODEL_FAMILIES="qwen25" \
+#   RERANK_PRIOR_IMAGE_MODEL_PATH=/path/to/generator \
 #   bash scripts/three_stage_retrieval_pipeline_multiview_image_prior.sh
-#
-# Open-domain prior examples:
-# RERANK_PRIOR_SOURCE=laion RERANK_PRIOR_SOURCE_LIMIT=1000 DATASETS=flickr \
+# Multiple generators can be supplied with RERANK_PRIOR_IMAGE_MODEL_PATHS.
+# Legacy dataset-image example:
+# RERANK_PRIOR_MODE=dataset_image_precomputed RERANK_PRIOR_SOURCE=laion \
+#   RERANK_PRIOR_SOURCE_LIMIT=1000 DATASETS=flickr \
 #   bash scripts/three_stage_retrieval_pipeline_multiview_image_prior.sh
-# RERANK_PRIOR_SOURCE=infoseek RERANK_PRIOR_SOURCE_LIMIT=1000 DATASETS=remuq \
-#   bash scripts/three_stage_retrieval_pipeline_multiview_image_prior.sh
-# RERANK_PRIOR_SOURCE=auto fills per-dataset defaults for a mixed batch.
 export PYTHON_BIN="${PYTHON_BIN:-/opt/conda/envs/mllm_retrieval/bin/python}"
 export DEEPSPEED_BIN="${DEEPSPEED_BIN:-/opt/conda/envs/mllm_retrieval/bin/deepspeed}"
 export DATASETS="${DATASETS:-flickr llava remuq}"
@@ -35,16 +34,29 @@ fi
 export QUERY_TYPE="${QUERY_TYPE:-image}"
 export RERANK_TEMPLATE="${RERANK_TEMPLATE:-what_caption_generation}"
 export MODIFY_TYPE="${MODIFY_TYPE:-modify_single}"
-export RERANK_PRIOR_MODE="${RERANK_PRIOR_MODE:-dataset_image_precomputed}"
+export RERANK_PRIOR_MODE="${RERANK_PRIOR_MODE:-generated_image_precomputed}"
+export RERANK_PRIOR_MODE="${RERANK_PRIOR_MODE,,}"
 export RERANK_PRIOR_EXAMPLE_MODE="${RERANK_PRIOR_EXAMPLE_MODE:-fixed}"
 export RERANK_PRIOR_EXAMPLES="${RERANK_PRIOR_EXAMPLES:-2}"
 export RERANK_PRIOR_EXAMPLE_MAX_TOKENS="${RERANK_PRIOR_EXAMPLE_MAX_TOKENS:-0}"
 export RERANK_PRIOR_SEED="${RERANK_PRIOR_SEED:-42}"
-# auto uses /root/gpufree-share/data/Unified-ImageText-2000 for Flickr/COCO
-# and /root/gpufree-share/data/InfoSeek_MBEIR_test_1000 for ReMUQ/LLaVA.
-export RERANK_PRIOR_SOURCE="${RERANK_PRIOR_SOURCE:-auto}"
-export RERANK_PRIOR_SOURCE_ROOT="${RERANK_PRIOR_SOURCE_ROOT-}"
-export RERANK_PRIOR_SOURCE_LIMIT="${RERANK_PRIOR_SOURCE_LIMIT:-1000}"
+
+case "$RERANK_PRIOR_MODE" in
+    generated_image_precomputed|generated_image_online|text_only)
+        target_launcher="three_stage_retrieval_pipeline_multiview_generated_image_prior.sh"
+        ;;
+    dataset_image_precomputed|dataset_image_online)
+        # Backward compatibility for the original dataset-image prior entry.
+        export RERANK_PRIOR_SOURCE="${RERANK_PRIOR_SOURCE:-auto}"
+        export RERANK_PRIOR_SOURCE_ROOT="${RERANK_PRIOR_SOURCE_ROOT-}"
+        export RERANK_PRIOR_SOURCE_LIMIT="${RERANK_PRIOR_SOURCE_LIMIT:-1000}"
+        target_launcher="three_stage_retrieval_pipeline_multiview.sh"
+        ;;
+    *)
+        echo "Unsupported RERANK_PRIOR_MODE for image-prior launcher: ${RERANK_PRIOR_MODE}" >&2
+        exit 2
+        ;;
+esac
 
 if [[ "$PYTHON_BIN" == */* ]]; then
     [[ -x "$PYTHON_BIN" ]] || { echo "Python executable not found: $PYTHON_BIN" >&2; exit 2; }
@@ -63,4 +75,4 @@ else
     }
 fi
 
-exec bash "$SCRIPT_DIR/three_stage_retrieval_pipeline_multiview.sh" "$@"
+exec bash "$SCRIPT_DIR/$target_launcher" "$@"
