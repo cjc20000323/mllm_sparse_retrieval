@@ -440,6 +440,17 @@ def arguments(argv=None):
                         help="fixed uses --rerank-prior-examples; auto fills the sampling-set "
                              "token budget with one deterministic shuffle")
     parser.add_argument("--rerank-prior-examples", type=int, default=2)
+    parser.add_argument(
+        "--rerank-prior-average-examples",
+        type=int,
+        default=0,
+        help="aggregate only this many first selected examples; 0 uses all",
+    )
+    parser.add_argument(
+        "--rerank-prior-average-sweep",
+        action="store_true",
+        help="evaluate fixed prefixes 10,20,... up to rerank-prior-examples",
+    )
     parser.add_argument("--rerank-prior-example-max-tokens", type=int, default=0)
     parser.add_argument("--rerank-prior-seed", type=int, default=42)
     parser.add_argument("--rerank-prior-cache-dir", type=Path)
@@ -656,6 +667,27 @@ def arguments(argv=None):
                 args.rerank_prior_source_root = None
         if args.rerank_prior_examples < 1:
             parser.error("--rerank-prior-examples must be positive.")
+        if args.rerank_prior_average_examples < 0:
+            parser.error("--rerank-prior-average-examples must be nonnegative.")
+        if args.rerank_prior_average_sweep:
+            if args.rerank_prior_average_examples != 0:
+                parser.error(
+                    "--rerank-prior-average-sweep conflicts with --rerank-prior-average-examples"
+                )
+            if args.rerank_prior_mode not in {
+                "dataset_image_precomputed", "generated_image_precomputed"
+            }:
+                parser.error(
+                    "--rerank-prior-average-sweep requires a precomputed image prior"
+                )
+            if args.rerank_prior_example_mode != "fixed":
+                parser.error(
+                    "--rerank-prior-average-sweep requires --rerank-prior-example-mode fixed"
+                )
+            if args.rerank_prior_examples < 10:
+                parser.error(
+                    "--rerank-prior-average-sweep requires at least 10 selected examples"
+                )
         if args.rerank_prior_example_max_tokens < 0:
             parser.error("--rerank-prior-example-max-tokens must be nonnegative.")
         if args.rerank_prior_cache_dir is not None:
@@ -2387,6 +2419,8 @@ def retrieve(args, distributed_context=None) -> dict[str, Any]:
                 rerank_prior_mode=args.rerank_prior_mode,
                 rerank_prior_example_mode=args.rerank_prior_example_mode,
                 rerank_prior_examples=args.rerank_prior_examples,
+                rerank_prior_average_examples=args.rerank_prior_average_examples,
+                rerank_prior_average_sweep=args.rerank_prior_average_sweep,
                 rerank_prior_example_max_tokens=args.rerank_prior_example_max_tokens,
                 rerank_prior_seed=args.rerank_prior_seed,
                 rerank_prior_source=args.rerank_prior_source,
@@ -2507,6 +2541,13 @@ def _write_multiscorer_recall(output: Path, reports, k_values, *, include_ranker
     )
 
 
+def prior_average_sweep_counts(requested):
+    counts = list(range(10, requested + 1, 10))
+    if not counts or counts[-1] != requested:
+        counts.append(requested)
+    return tuple(counts)
+
+
 def _result_output_dir(args, result, output_parent, *, multi_scorers, multi_rankers):
     from adaptive_views import digest
 
@@ -2514,11 +2555,18 @@ def _result_output_dir(args, result, output_parent, *, multi_scorers, multi_rank
     source_component = prior_source_path_component(args)
     if source_component:
         base /= source_component
+    sweep_count = getattr(args, "_prior_average_sweep_count", None)
+    sweep_component = (
+        Path("image_prior_sweep") / f"n{int(sweep_count):03d}"
+        if sweep_count is not None else None
+    )
     if not multi_scorers and not multi_rankers:
-        return base / digest(result["metadata"])[:16]
+        return base / sweep_component / digest(result["metadata"])[:16] if sweep_component else base / digest(result["metadata"])[:16]
     if output_parent is None:
         raise ValueError("Multi-run output requires a parent directory")
     result_dir = output_parent
+    if sweep_component:
+        result_dir /= sweep_component
     if multi_scorers:
         result_dir /= args.stage2_scorer
     if multi_rankers:
@@ -2584,7 +2632,11 @@ def _run_ranker(
             local_second_stage = _collective_local_result(
                 context,
                 lambda: api.run_stage3(
-                    args, result["local_first"], context, progress_observer=stage2_progress,
+                    args,
+                    result["local_first"],
+                    context,
+                    progress_observer=stage2_progress,
+                    prior_detail_dir=output_dir / "image_prior_details",
                 ),
             )
             elapsed["stage2"] = _max_stage_seconds(perf_counter() - start, context)
@@ -2624,7 +2676,12 @@ def _run_ranker(
             start = perf_counter()
             local_third = _collective_local_result(
                 context,
-                lambda: api.run_stage3(args, result["local_second"], context),
+                lambda: api.run_stage3(
+                    args,
+                    result["local_second"],
+                    context,
+                    prior_detail_dir=output_dir / "image_prior_details",
+                ),
             )
             elapsed["stage3"] = _max_stage_seconds(perf_counter() - start, context)
             ranked = api._gather_run(local_third, context)
@@ -2745,6 +2802,15 @@ def _run_scorer(
     ranker_invocations = (
         [args] if args.stop_after_stage2 else ranker_model_namespaces(args)
     )
+    if not args.stop_after_stage2 and args.rerank_prior_average_sweep:
+        expanded = []
+        for invocation in ranker_invocations:
+            for count in prior_average_sweep_counts(invocation.rerank_prior_examples):
+                sweep_args = copy.deepcopy(invocation)
+                sweep_args.rerank_prior_average_examples = count
+                sweep_args._prior_average_sweep_count = count
+                expanded.append(sweep_args)
+        ranker_invocations = expanded
     multiple = multi_scorers or multi_rankers
     summaries = []
     for ranker_args in ranker_invocations:

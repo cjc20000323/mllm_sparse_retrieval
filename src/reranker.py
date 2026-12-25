@@ -19,7 +19,9 @@ from rerank_batching import (
 from rerank_prior_cache import (
     DATASET_IMAGE_PRIOR_MODES, PRIOR_MODE_DATASET_IMAGE_PRECOMPUTED,
     PRIOR_MODE_DATASET_IMAGE_ONLINE, PRIOR_MODE_TEXT_ONLY,
-    candidate_key, fingerprint, load_or_build_prior_cache, prior_metadata,
+    DetailedPriorScore, aggregate_prior_log_probabilities, candidate_key,
+    fingerprint, load_or_build_prior_cache, prior_metadata,
+    save_detailed_prior_snapshot,
     validate_prior_cache_options, validate_rerank_prior_options,
 )
 
@@ -686,14 +688,14 @@ class Reranker:
                 )
         return selected, sampling
 
-    def _dataset_image_prior_nll(
+    def _dataset_image_prior_details(
         self,
         candidates: list[tuple[Any, str]],
         template: str,
         examples: list[dict[str, Any]],
         task_type: str,
         batch_size: int,
-    ) -> list[float]:
+    ) -> list[DetailedPriorScore]:
         validate_rerank_batch_size(batch_size)
         expanded: list[tuple[int, RerankRequest]] = []
         for candidate_index, (candidate_id, candidate_text) in enumerate(candidates):
@@ -728,7 +730,7 @@ class Reranker:
                 counts[candidate_index] += 1
         if any(count != len(examples) for count in counts):
             raise ValueError("Dataset-image prior did not score every selected example")
-        results = []
+        results: list[DetailedPriorScore] = []
         for candidate_id, per_example in zip(candidates, log_probabilities):
             stacked = torch.stack(per_example, dim=0)
             mean_token_nll = (
@@ -739,8 +741,29 @@ class Reranker:
                 raise ValueError(
                     f"Dataset-image prior produced a non-finite NLL for {candidate_id!r}"
                 )
-            results.append(float(value.item()))
+            example_mean = (-stacked.mean(dim=1)).detach().cpu().numpy().astype("float32")
+            token_log_probabilities = stacked.detach().cpu().numpy().astype("float32")
+            results.append(DetailedPriorScore(
+                mean_nll=float(value.item()),
+                example_mean_nll=tuple(float(item) for item in example_mean),
+                token_log_probabilities=token_log_probabilities,
+            ))
         return results
+
+    def _dataset_image_prior_nll(
+        self,
+        candidates: list[tuple[Any, str]],
+        template: str,
+        examples: list[dict[str, Any]],
+        task_type: str,
+        batch_size: int,
+    ) -> list[float]:
+        return [
+            detail.mean_nll
+            for detail in self._dataset_image_prior_details(
+                candidates, template, examples, task_type, batch_size,
+            )
+        ]
 
     def _dataset_image_prior_scorer(self, batch_requests, template, examples, task_type, batch_size):
         candidates = []
@@ -760,7 +783,9 @@ class Reranker:
             run = run['docs']
         return sorted(run, key=run.get, reverse=True)[:max(0, int(rerank_num))]
 
-    def _online_prior_signature(self, template, examples, task_type, prior_mode):
+    def _online_prior_signature(
+        self, template, examples, task_type, prior_mode, average_examples=0,
+    ):
         report = getattr(self, 'prior_cache_report', None)
         manifest = (
             report.get('example_manifest')
@@ -773,6 +798,7 @@ class Reranker:
             'template': template,
             'task_type': task_type,
             'prior_mode': prior_mode,
+            'average_examples': average_examples,
             'scoring': (
                 report.get('scoring')
                 if isinstance(report, dict)
@@ -853,6 +879,7 @@ class Reranker:
         examples,
         task_type,
         batch_size,
+        average_examples=0,
     ):
         if dist.is_available() and dist.is_initialized():
             rank = dist.get_rank()
@@ -885,14 +912,27 @@ class Reranker:
                             'Dataset-image prior candidate text differs from the prepared snapshot'
                         )
                     current.append((candidate_id, candidate_text))
-                values = self._dataset_image_prior_nll(
+                details = self._dataset_image_prior_details(
                     current, template, examples, task_type, batch_size,
                 )
-                if len(values) != len(batch):
+                if len(details) != len(batch):
                     raise ValueError(
                         'Dataset-image prior must return one NLL per online candidate'
                     )
-                for (key, _), value in zip(batch, values):
+                for (key, _), detail in zip(batch, details):
+                    example_count = len(detail.example_mean_nll)
+                    if average_examples > example_count:
+                        raise ValueError(
+                            f'Prior average example count {average_examples} exceeds '
+                            f'selected examples {example_count}'
+                        )
+                    value = (
+                        detail.mean_nll
+                        if average_examples in {0, example_count}
+                        else aggregate_prior_log_probabilities(
+                            detail.token_log_probabilities, average_examples
+                        )[0]
+                    )
                     if (
                         isinstance(value, bool)
                         or not isinstance(value, (int, float))
@@ -901,7 +941,7 @@ class Reranker:
                         raise ValueError(
                             f'Dataset-image prior returned an invalid NLL for {key!r}'
                         )
-                    entries.append((key, float(value)))
+                    entries.append((key, float(value), detail))
         except Exception as exc:
             error = f'rank {rank}: {type(exc).__name__}: {exc}'
         packet = {
@@ -922,13 +962,15 @@ class Reranker:
         if not all(isinstance(item, dict) for item in packets):
             raise RuntimeError('Dataset-image online prior scoring returned an invalid packet')
         scores = {}
+        details_by_key = {}
         for item in packets:
-            for key, value in item['entries']:
+            for key, value, detail in item['entries']:
                 if key in scores:
                     raise ValueError(
                         f'Dataset-image online prior scored candidate more than once: {key}'
                     )
                 scores[key] = float(value)
+                details_by_key[key] = detail
         expected = {key for key, _ in candidates}
         if set(scores) != expected:
             missing = len(expected - set(scores))
@@ -939,7 +981,7 @@ class Reranker:
             )
         seconds = max(float(item['seconds']) for item in packets)
         del packets
-        return scores, seconds
+        return scores, details_by_key, seconds
 
     def _prepare_online_dataset_image_prior_scores(
         self,
@@ -951,9 +993,10 @@ class Reranker:
         prior_mode,
         batch_size,
     ):
+        average_examples = getattr(self, '_caption_prior_average_examples', 0)
         try:
             signature = self._online_prior_signature(
-                template, examples, task_type, prior_mode,
+                template, examples, task_type, prior_mode, average_examples,
             )
             packet = self._online_prior_candidate_packet(
                 fusion_run, rerank_num, signature,
@@ -968,6 +1011,8 @@ class Reranker:
             }
         if getattr(self, '_caption_prior_online_signature', None) != signature:
             self._caption_prior_online_scores = {}
+            self._caption_prior_online_details = {}
+            self._caption_prior_online_candidate_ids = {}
             self._caption_prior_online_report = None
         self._caption_prior_online_signature = signature
         packets = self._exchange_online_prior_packets(packet)
@@ -979,16 +1024,69 @@ class Reranker:
         cache = getattr(self, '_caption_prior_online_scores', None)
         if not isinstance(cache, dict):
             cache = {}
+        detail_cache = getattr(self, '_caption_prior_online_details', None)
+        if not isinstance(detail_cache, dict):
+            detail_cache = {}
         missing = [
             (key, candidate_id)
             for key, candidate_id in candidates
             if key not in cache
         ]
-        computed, score_seconds = self._score_online_prior_candidates(
-            missing, template, examples, task_type, batch_size,
+        computed, computed_details, score_seconds = self._score_online_prior_candidates(
+            missing, template, examples, task_type, batch_size, average_examples,
         )
         cache.update(computed)
+        detail_cache.update(computed_details)
         self._caption_prior_online_scores = cache
+        self._caption_prior_online_details = detail_cache
+        online_detail_report = None
+        detail_dir = getattr(self, '_caption_prior_detail_dir', None)
+        if detail_dir is not None and _is_main_process():
+            key_to_candidate = dict(
+                getattr(self, '_caption_prior_online_candidate_ids', {})
+            )
+            key_to_candidate.update(dict(candidates))
+            self._caption_prior_online_candidate_ids = key_to_candidate
+            keys = sorted(detail_cache)
+            if any(key not in key_to_candidate for key in keys):
+                raise ValueError(
+                    'Online prior detail cache contains an unknown candidate key'
+                )
+            detail_entries = []
+            detail_values = []
+            prior_report = getattr(self, 'prior_cache_report', None) or {}
+            for key in keys:
+                candidate_id = key_to_candidate[key]
+                if candidate_id not in self.text_map:
+                    raise ValueError(
+                        f'Missing corpus text for online prior detail candidate {candidate_id!r}'
+                    )
+                detail = detail_cache[key]
+                detail_entries.append({
+                    'key': key,
+                    'candidate_id': str(candidate_id),
+                    'text_sha256': hashlib.sha256(
+                        self.text_map[candidate_id].encode('utf-8')
+                    ).hexdigest(),
+                    'mean_nll': float(detail.mean_nll),
+                    'example_mean_nll': [float(item) for item in detail.example_mean_nll],
+                })
+                detail_values.append(detail)
+            online_detail_report = save_detailed_prior_snapshot(
+                detail_dir,
+                detail_entries,
+                detail_values,
+                {
+                    'execution': 'online',
+                    'dataset': self.data_name,
+                    'query_type': self.query_type,
+                    'prior_mode': prior_mode,
+                    'scoring': prior_report.get('scoring'),
+                    'example_manifest': prior_report.get('example_manifest'),
+                    'example_sampling': prior_report.get('example_sampling'),
+                    'average_example_count': average_examples,
+                },
+            )
         previous = getattr(self, '_caption_prior_online_report', None)
         if not isinstance(previous, dict):
             previous = {}
@@ -1025,10 +1123,14 @@ class Reranker:
             'score_seconds': total_seconds,
             'time_unit': 'seconds',
         }
+        if online_detail_report is not None:
+            report['per_example_details'] = online_detail_report
         self._caption_prior_online_report = report
         prior_report = getattr(self, 'prior_cache_report', None)
         if isinstance(prior_report, dict):
             prior_report['online_memoization'] = dict(report)
+            if online_detail_report is not None:
+                prior_report['per_example_details'] = dict(online_detail_report)
         if _is_main_process():
             print(
                 '[prior-online-memo] '
@@ -1788,17 +1890,24 @@ class Reranker:
             )
 
             def score_batch(batch):
-                return self._dataset_image_prior_nll(
+                return self._dataset_image_prior_details(
                     batch, template, typed_examples, training_args.task_type,
                     rerank_batch_size,
                 )
 
+        detailed_prior = prior_mode != PRIOR_MODE_TEXT_ONLY
+        average_examples = (
+            int(getattr(search_args, 'rerank_prior_average_examples', 0) or 0)
+            if detailed_prior else 0
+        )
         if enabled:
             with torch.no_grad(), torch.amp.autocast("cuda") if training_args.fp16 else nullcontext():
                 self._caption_prior_scores, self.prior_cache_report = load_or_build_prior_cache(
                     metadata, candidates, score_batch, rerank_batch_size,
                     cache_dir=getattr(search_args, 'rerank_prior_cache_dir', None),
                     progress_factory=tqdm,
+                    detailed_prior=detailed_prior,
+                    average_examples=average_examples,
                 )
         else:
             self._caption_prior_scores = None
@@ -1812,8 +1921,14 @@ class Reranker:
         self._caption_prior_texts = dict(self.text_map)
         self._caption_prior_mode = prior_mode
         self._caption_prior_examples = selected_examples
+        self._caption_prior_average_examples = average_examples
+        self._caption_prior_detail_dir = getattr(
+            search_args, 'rerank_prior_detail_dir', None
+        )
         if prior_mode == PRIOR_MODE_DATASET_IMAGE_ONLINE and not enabled:
             self._caption_prior_online_scores = {}
+            self._caption_prior_online_details = {}
+            self._caption_prior_online_candidate_ids = {}
             self._caption_prior_online_signature = None
             self._caption_prior_online_report = None
         self.prior_cache_report['prepare_seconds'] = time.perf_counter() - prepare_started
@@ -1823,6 +1938,11 @@ class Reranker:
                 prior_mode=prior_mode,
                 example_sampling=example_sampling,
                 example_manifest=example_manifest,
+                average_example_count=(
+                    int(average_examples)
+                    if average_examples
+                    else int((example_sampling or {}).get('actual_count', 0))
+                ),
             )
             if example_source is not None:
                 self.prior_cache_report["example_source"] = example_source
@@ -1865,6 +1985,8 @@ class Reranker:
             if (
                 getattr(self, '_caption_prior_mode', None) != prior_mode
                 or getattr(self, '_caption_prior_template', None) != template
+                or getattr(self, '_caption_prior_average_examples', 0)
+                != int(getattr(search_args, 'rerank_prior_average_examples', 0) or 0)
                 or not isinstance(examples, list)
                 or not examples
             ):

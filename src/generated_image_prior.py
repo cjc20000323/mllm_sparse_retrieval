@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+from time import perf_counter
 from typing import Any, Callable, Iterable, Protocol
 
 from PIL import Image
@@ -340,11 +341,23 @@ def generate_image_pool(
     generator: TextToImageBackend,
     artifact_root: str | Path,
     scope: dict[str, Any],
+    progress_callback: Callable[[str], None] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], list[dict[str, Any]]]:
     """Generate or reuse one image for each selected corpus text."""
     if not sources:
         raise ValueError("Generated image prior requires a nonempty corpus sample")
+    if progress_callback is not None and not callable(progress_callback):
+        raise TypeError("Generated image progress_callback must be callable or None")
     config.validate()
+    started = perf_counter()
+    total = len(sources)
+    batch_size = config.batch_size
+    batch_count = (total + batch_size - 1) // batch_size
+
+    def report_progress(message: str) -> None:
+        if progress_callback is not None:
+            progress_callback(message)
+
     cache_payload = {
         "version": IMAGE_ARTIFACT_VERSION,
         "scope": scope,
@@ -391,13 +404,31 @@ def generate_image_pool(
             manifest_payload = None
 
     if manifest_payload is None:
-        batch_size = config.batch_size
-        for start in range(0, len(sources), batch_size):
+        generated_count = 0
+        cached_count = 0
+        for batch_number, start in enumerate(
+            range(0, total, batch_size),
+            start=1,
+        ):
             stop = min(start + batch_size, len(sources))
             if all(_valid_image(
                 images[index], config.width, config.height
             ) for index in range(start, stop)):
+                cached_count += stop - start
+                report_progress(
+                    f"[generated-image-prior] images {stop}/{total}: "
+                    f"cached batch {batch_number}/{batch_count} "
+                    f"(generated={generated_count}, cached={cached_count}, "
+                    f"elapsed={perf_counter() - started:.1f}s)"
+                )
                 continue
+            report_progress(
+                f"[generated-image-prior] images {start}/{total}: "
+                f"generating images {start + 1}-{stop} "
+                f"(batch {batch_number}/{batch_count}, "
+                f"generated={generated_count}, cached={cached_count}, "
+                f"elapsed={perf_counter() - started:.1f}s)"
+            )
             generated = generator.generate(prompts[start:stop], config.seed + start)
             if len(generated) != stop - start:
                 raise RuntimeError("Image generator returned the wrong number of images")
@@ -408,7 +439,14 @@ def generate_image_pool(
                         f"{(config.width, config.height)}"
                     )
                 _save_png_atomic(images[index], image)
+            generated_count += stop - start
 
+        report_progress(
+            f"[generated-image-prior] images {total}/{total}: "
+            f"validating images and writing manifest "
+            f"(generated={generated_count}, cached={cached_count}, "
+            f"elapsed={perf_counter() - started:.1f}s)"
+        )
         rows = []
         for index, (source, prompt, path) in enumerate(zip(sources, prompts, images)):
             if not _valid_image(path, config.width, config.height):
@@ -430,6 +468,17 @@ def generate_image_pool(
             "image_artifact_fingerprint": fingerprint(rows),
         }
         _atomic_write_json(manifest_path, manifest_payload)
+        report_progress(
+            f"[generated-image-prior] images {total}/{total}: complete "
+            f"(generated={generated_count}, cached={cached_count}, "
+            f"elapsed={perf_counter() - started:.1f}s)"
+        )
+    else:
+        report_progress(
+            f"[generated-image-prior] images {total}/{total}: cache hit "
+            f"(generated=0, cached={total}, "
+            f"elapsed={perf_counter() - started:.1f}s)"
+        )
 
     records = [
         {
@@ -621,25 +670,44 @@ def _question_constraints(profile: dict[str, Any]) -> tuple[int, int, int, int]:
 def build_question_prompt(
     profile: dict[str, Any],
     *,
+    use_demonstrations: bool = True,
     correction: str | None = None,
 ) -> str:
+    if not isinstance(use_demonstrations, bool):
+        raise ValueError("Generated-prior question use_demonstrations must be boolean")
     minimum, maximum, min_sentences, max_sentences = _question_constraints(profile)
     forms = ", ".join(
         f"{name}={count}" for name, count in profile["question_forms"].items()
-    )
-    demonstrations = "\n".join(
-        f"- {record['text']}" for record in profile["demonstrations"]
     )
     openings = ", ".join(
         f"{row['phrase']} ({row['fraction']:.0%})"
         for row in profile["opening_phrases"]
     )
     opening_line = f"- Common question openings: {openings}.\n" if openings else ""
+    if use_demonstrations:
+        question_instruction = (
+            "Inspect the image and write one new question of the same kind as "
+            "the real dataset questions shown below; "
+        )
+        demonstrations = "\n".join(
+            f"- {record['text']}" for record in profile["demonstrations"]
+        )
+        demonstrations_section = (
+            "Real questions from the dataset (do not copy them):\n"
+            f"{demonstrations}\n"
+        )
+    else:
+        question_instruction = (
+            "Inspect the image and write one new question that matches the "
+            "dataset question style inferred below; "
+        )
+        demonstrations_section = ""
     body = (
         "<image>\n"
         "You are creating one synthetic example for an image-question retrieval "
-        "dataset. Inspect the image and write one new question of the same kind as "
-        "the real dataset questions shown below; the question may be answerable "
+        "dataset. "
+        + question_instruction +
+        "the question may be answerable "
         "from the image alone or may need knowledge beyond the image, whichever "
         "matches the dataset style.\n"
         "Match the dataset question style inferred below:\n"
@@ -650,9 +718,8 @@ def build_question_prompt(
         f"- Question forms observed in the dataset: {forms}.\n"
         f"- The dataset uses a question mark in {profile['question_mark_fraction']:.0%} "
         "of examples.\n"
-        + opening_line +
-        "Real questions from the dataset (do not copy them):\n"
-        f"{demonstrations}\n"
+        + opening_line
+        + demonstrations_section +
         "Return only the new question. Do not include an answer, explanation, title, "
         "bullet, quotation marks, markdown or any discussion of a generated/synthetic "
         "image. Use the same language and interrogative style as the real questions."
@@ -675,7 +742,14 @@ _FORBIDDEN_QUESTION_PATTERNS = (
 )
 
 
-def validate_generated_question(raw: str, profile: dict[str, Any]) -> str:
+def validate_generated_question(
+    raw: str,
+    profile: dict[str, Any],
+    *,
+    use_demonstrations: bool = True,
+) -> str:
+    if not isinstance(use_demonstrations, bool):
+        raise ValueError("Generated-prior question use_demonstrations must be boolean")
     if not isinstance(raw, str):
         raise ValueError("model did not return text")
     text = " ".join(raw.strip().split())
@@ -683,12 +757,15 @@ def validate_generated_question(raw: str, profile: dict[str, Any]) -> str:
         text = text[1:-1].strip()
     if not text:
         raise ValueError("the question was empty")
-    normalized_demonstrations = {
-        " ".join(record["text"].strip().split()).casefold()
-        for record in profile["demonstrations"]
-    }
-    if text.casefold() in normalized_demonstrations:
-        raise ValueError("it copied a real dataset question instead of writing a new one")
+    if use_demonstrations:
+        normalized_demonstrations = {
+            " ".join(record["text"].strip().split()).casefold()
+            for record in profile["demonstrations"]
+        }
+        if text.casefold() in normalized_demonstrations:
+            raise ValueError(
+                "it copied a real dataset question instead of writing a new one"
+            )
     for pattern in _FORBIDDEN_QUESTION_PATTERNS:
         if re.search(pattern, text, flags=re.IGNORECASE):
             raise ValueError("the output contains a label, explanation or synthetic-image reference")
@@ -725,6 +802,7 @@ def generate_it2t_questions(
     question_generator: Callable[[str, str, int], str],
     question_model_identity: dict[str, Any],
     artifact_root: str | Path,
+    use_demonstrations: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], list[dict[str, Any]]]:
     """Generate one image-grounded question for every synthetic it2t example.
 
@@ -732,6 +810,8 @@ def generate_it2t_questions(
     instead of failing the run, and the manifest is rewritten after every
     example so an interrupted run resumes with only the missing questions.
     """
+    if not isinstance(use_demonstrations, bool):
+        raise ValueError("Generated-prior question use_demonstrations must be boolean")
     if len(pool) != len(source_records):
         raise ValueError("Generated it2t pool and source records have different lengths")
     if not pool:
@@ -751,6 +831,9 @@ def generate_it2t_questions(
         "profile": profile,
         "images": images,
     }
+    if not use_demonstrations:
+        # Preserve existing cache keys for the default demonstration prompt.
+        cache_payload["use_demonstrations"] = False
     cache_key = fingerprint(cache_payload)
     directory = (
         Path(artifact_root).expanduser().resolve()
@@ -773,7 +856,11 @@ def generate_it2t_questions(
             if set(payload.get("dropped", {})) - expected_ids:
                 raise ValueError("dropped IDs do not match generated images")
             questions = {
-                identifier: validate_generated_question(text, profile)
+                identifier: validate_generated_question(
+                    text,
+                    profile,
+                    use_demonstrations=use_demonstrations,
+                )
                 for identifier, text in payload.get("questions", {}).items()
             }
             dropped = dict(payload.get("dropped", {}))
@@ -797,14 +884,22 @@ def generate_it2t_questions(
             accepted = None
             attempts = []
             for attempt in range(1, 4):
-                prompt = build_question_prompt(profile, correction=correction)
+                prompt = build_question_prompt(
+                    profile,
+                    use_demonstrations=use_demonstrations,
+                    correction=correction,
+                )
                 raw = question_generator(
                     prompt,
                     source["image_path"],
                     maximum_tokens,
                 )
                 try:
-                    accepted = validate_generated_question(raw, profile)
+                    accepted = validate_generated_question(
+                        raw,
+                        profile,
+                        use_demonstrations=use_demonstrations,
+                    )
                     attempts.append({"attempt": attempt, "accepted": True})
                     break
                 except ValueError as exc:
@@ -830,6 +925,7 @@ def generate_it2t_questions(
                 manifest_path,
                 {
                     **cache_payload,
+                    "use_demonstrations": use_demonstrations,
                     "cache_key": cache_key,
                     "questions": questions,
                     "dropped": dropped,
@@ -872,6 +968,7 @@ def generate_it2t_questions(
         "question_model": question_model_identity,
         "style_profile": profile,
         "prompt_version": QUESTION_PROMPT_VERSION,
+        "use_demonstrations": use_demonstrations,
         "dropped_count": len(dropped),
         "dropped": sorted(dropped),
     }

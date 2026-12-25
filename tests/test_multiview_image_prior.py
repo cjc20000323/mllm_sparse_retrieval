@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from PIL import Image
+import numpy as np
 import torch
 
 
@@ -35,6 +36,7 @@ CAPTION_SCORES = "_caption_scores"
 CAPTION_TOKEN_LOG_PROBS = "_caption_token_log_probabilities"
 SELECT_DATASET_EXAMPLES = "_select_dataset_image_prior_examples"
 DATASET_PRIOR_NLL = "_dataset_image_prior_nll"
+DATASET_PRIOR_DETAILS = "_dataset_image_prior_details"
 DATASET_PRIOR_REQUESTS = "_dataset_image_prior_requests"
 DATASET_PRIOR_SCORER = "_dataset_image_prior_scorer"
 PREPARE_ONLINE_PRIOR = "_prepare_online_dataset_image_prior_scores"
@@ -45,6 +47,14 @@ PRIOR_METADATA = "prior_metadata"
 LOAD_OR_BUILD_PRIOR_CACHE = "load_or_build_prior_cache"
 QUERY_PROGRESS = "_stage3_query_progress"
 CANDIDATE_PROGRESS = "_stage3_candidate_progress"
+
+
+def detailed_prior(value):
+    return prior_cache.DetailedPriorScore(
+        mean_nll=float(value),
+        example_mean_nll=(float(value),),
+        token_log_probabilities=np.asarray([[-float(value)]], dtype=np.float32),
+    )
 
 
 class IndependentPriorSampler:
@@ -1019,12 +1029,12 @@ class DatasetImagePriorScoringTests(unittest.TestCase):
         def score(candidates, *_args, **_kwargs):
             score_calls.append([candidate_id for candidate_id, _ in candidates])
             return [
-                {"a": 1.0, "b": 2.0, "c": 3.0}[candidate_id]
+                detailed_prior({"a": 1.0, "b": 2.0, "c": 3.0}[candidate_id])
                 for candidate_id, _ in candidates
             ]
 
         with (
-            patch.object(ranker, DATASET_PRIOR_NLL, side_effect=score),
+            patch.object(ranker, DATASET_PRIOR_DETAILS, side_effect=score),
             patch.object(reranker_module, "_is_main_process", return_value=False),
         ):
             first = getattr(ranker, PREPARE_ONLINE_PRIOR)(
@@ -1100,11 +1110,15 @@ class DatasetImagePriorScoringTests(unittest.TestCase):
         key_a = prior_cache.candidate_key("a")
         key_b = prior_cache.candidate_key("b")
         candidates = [(key_a, "a"), (key_b, "b")]
-        score = Mock(return_value=[2.0])
+        score = Mock(return_value=[detailed_prior(2.0)])
 
         def gather(packet):
             return [
-                {"error": None, "entries": [(key_a, 1.0)], "seconds": 0.25},
+                {
+                    "error": None,
+                    "entries": [(key_a, 1.0, detailed_prior(1.0))],
+                    "seconds": 0.25,
+                },
                 packet,
             ]
 
@@ -1113,10 +1127,10 @@ class DatasetImagePriorScoringTests(unittest.TestCase):
             patch.object(reranker_module.dist, "is_initialized", return_value=True),
             patch.object(reranker_module.dist, "get_rank", return_value=1),
             patch.object(reranker_module.dist, "get_world_size", return_value=2),
-            patch.object(ranker, DATASET_PRIOR_NLL, score),
+            patch.object(ranker, DATASET_PRIOR_DETAILS, score),
             patch.object(ranker, "_exchange_online_prior_packets", side_effect=gather),
         ):
-            scores, seconds = ranker._score_online_prior_candidates(
+            scores, _, seconds = ranker._score_online_prior_candidates(
                 candidates, "prefix", [{"id": "example"}], "ir", 1,
             )
 
@@ -1148,7 +1162,11 @@ class DatasetImagePriorScoringTests(unittest.TestCase):
             patch.object(reranker_module.dist, "is_initialized", return_value=True),
             patch.object(reranker_module.dist, "get_rank", return_value=1),
             patch.object(reranker_module.dist, "get_world_size", return_value=2),
-            patch.object(ranker, DATASET_PRIOR_NLL, return_value=[1.0]),
+            patch.object(
+                ranker,
+                DATASET_PRIOR_DETAILS,
+                return_value=[detailed_prior(1.0)],
+            ),
             patch.object(ranker, "_exchange_online_prior_packets", side_effect=gather),
         ):
             with self.assertRaisesRegex(RuntimeError, "rank 0"):

@@ -14,6 +14,102 @@ import three_stage_retrieval_pipeline_multiview_generated_image_prior as gpu_mul
 
 
 class GeneratedPriorGpuEntryTests(unittest.TestCase):
+    def test_question_demonstrations_flag_defaults_true_and_can_be_disabled(self):
+        default = gpu_multiview.arguments([])
+        enabled = gpu_multiview.arguments([
+            "--rerank-prior-question-use-demonstrations",
+        ])
+        disabled = gpu_multiview.arguments([
+            "--no-rerank-prior-question-use-demonstrations",
+        ])
+        self.assertTrue(default.rerank_prior_question_use_demonstrations)
+        self.assertTrue(enabled.rerank_prior_question_use_demonstrations)
+        self.assertFalse(disabled.rerank_prior_question_use_demonstrations)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            image_model = Path(temporary) / "sdxl"
+            image_model.mkdir()
+            common = [
+                "--dataset-name",
+                "remuq",
+                "--rerank-prior-mode",
+                "generated_image_precomputed",
+                "--rerank-prior-image-model-name-or-path",
+                str(image_model),
+            ]
+            enabled_args = gpu_multiview.arguments(common)
+            disabled_args = gpu_multiview.arguments([
+                *common,
+                "--no-rerank-prior-question-use-demonstrations",
+            ])
+            with_demonstrations = gpu_multiview.multi_scorer_configuration(
+                enabled_args,
+                include_rankers=False,
+            )["arguments"]
+            without_demonstrations = gpu_multiview.multi_scorer_configuration(
+                disabled_args,
+                include_rankers=False,
+            )["arguments"]
+            base_metadata = {"retrieval": "same"}
+            enabled_metadata = {
+                **base_metadata,
+                **gpu_multiview.question_demonstration_configuration(
+                    enabled_args
+                ),
+            }
+            disabled_metadata = {
+                **base_metadata,
+                **gpu_multiview.question_demonstration_configuration(
+                    disabled_args
+                ),
+            }
+            enabled_dir = gpu_multiview._result_output_dir(
+                enabled_args,
+                {"metadata": enabled_metadata},
+                None,
+                multi_scorers=False,
+                multi_rankers=False,
+                multi_generators=False,
+            )
+            disabled_dir = gpu_multiview._result_output_dir(
+                disabled_args,
+                {"metadata": disabled_metadata},
+                None,
+                multi_scorers=False,
+                multi_rankers=False,
+                multi_generators=False,
+            )
+        self.assertEqual(enabled_metadata, base_metadata)
+        self.assertEqual(disabled_metadata, {
+            **base_metadata,
+            "rerank_prior_question_use_demonstrations": False,
+        })
+        self.assertNotEqual(enabled_dir, disabled_dir)
+        self.assertNotIn(
+            "rerank_prior_question_use_demonstrations",
+            with_demonstrations,
+        )
+        self.assertFalse(
+            without_demonstrations[
+                "rerank_prior_question_use_demonstrations"
+            ]
+        )
+
+    def test_both_entrypoints_put_question_mode_in_retrieval_metadata(self):
+        for filename in (
+            "three_stage_retrieval_pipeline_multiview_generated_image_prior.py",
+            "three_stage_retrieval_pipeline_multiview_npu_generated_image_prior.py",
+        ):
+            source = (SRC / filename).read_text(encoding="utf-8")
+            self.assertIn(
+                "metadata.update(question_demonstration_configuration(args))",
+                source,
+            )
+            self.assertIn(
+                "progress_callback=lambda message: print(message, flush=True)",
+                source,
+            )
+
     def test_gpu_shell_and_python_remove_npu_runtime(self):
         root = ROOT
         script = (
@@ -40,10 +136,12 @@ class GeneratedPriorGpuEntryTests(unittest.TestCase):
             "generated_image_precomputed",
             "RERANK_PRIOR_IMAGE_MODEL_PATHS",
             "RERANK_PRIOR_EXAMPLES",
+            "RERANK_PRIOR_QUESTION_USE_DEMONSTRATIONS",
             "forced_single_query_args",
             '*" coco "*|*" flickr "*',
             "three_stage_retrieval_pipeline_multiview_generated_image_prior.py",
             "/root/gpufree-share/checkpoints/stable-diffusion-xl-base-1.0",
+            "--no-rerank-prior-question-use-demonstrations",
         ):
             self.assertIn(required, script)
 
@@ -66,6 +164,10 @@ class GeneratedPriorGpuEntryTests(unittest.TestCase):
         self.assertIn("_generated_image_prior_example_pool", python_entry)
         self.assertIn("generated_image_model_namespaces", python_entry)
         self.assertIn("multi_generators", python_entry)
+        self.assertIn(
+            "--rerank-prior-question-use-demonstrations", python_entry
+        )
+        self.assertIn("use_demonstrations=", python_entry)
         self.assertNotIn("--rerank-prior-source ", script)
         self.assertNotIn("--rerank-prior-source-limit", python_entry)
 

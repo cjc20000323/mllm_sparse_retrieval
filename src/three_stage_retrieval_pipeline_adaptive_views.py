@@ -3279,6 +3279,8 @@ def _dispatch_stage3_rerank(
             use_rerank_prior_cache=getattr(args, "use_rerank_prior_cache", False),
             rerank_prior_cache_dir=getattr(args, "rerank_prior_cache_dir", None),
             rerank_prior_mode=getattr(args, "rerank_prior_mode", "text_only"),
+            rerank_prior_average_examples=getattr(args, "rerank_prior_average_examples", 0),
+            rerank_prior_detail_dir=getattr(args, "rerank_prior_detail_dir", None),
             ranker_llava_image_mode=getattr(args, "ranker_llava_image_mode", None),
         )
         if (
@@ -3313,9 +3315,12 @@ def run_stage3(
     hybrid_run: Run,
     distributed_context: Optional[DistributedContext] = None,
     timing: Optional[StageTimer] = None,
-    *, progress_observer: Any = None,
+    *, progress_observer: Any = None, prior_detail_dir: str | Path | None = None,
 ) -> Run:
     import torch
+
+    if prior_detail_dir is not None:
+        args.rerank_prior_detail_dir = str(prior_detail_dir)
 
     if args.ranker_run:
         if timing is not None:
@@ -3424,6 +3429,10 @@ def run_stage3(
                 use_rerank_prior_cache=use_prior_cache,
                 rerank_prior_cache_dir=args.rerank_prior_cache_dir,
                 rerank_prior_mode=prior_mode,
+                rerank_prior_average_examples=getattr(
+                    args, "rerank_prior_average_examples", 0
+                ),
+                rerank_prior_detail_dir=getattr(args, "rerank_prior_detail_dir", None),
                 ranker_llava_image_mode=getattr(args, "ranker_llava_image_mode", None),
             )
             with timing.measure("prior_cache_prepare", model=model, core=False) if timing is not None else nullcontext():

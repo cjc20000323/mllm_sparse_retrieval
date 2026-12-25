@@ -135,6 +135,8 @@ RERANK_PRIOR_MODE="${RERANK_PRIOR_MODE:-generated_image_precomputed}"
 # sequential runs; the image and question caches let each run resume.
 RERANK_PRIOR_EXAMPLE_MODE="${RERANK_PRIOR_EXAMPLE_MODE:-fixed}"
 RERANK_PRIOR_EXAMPLES="${RERANK_PRIOR_EXAMPLES:-2}"
+RERANK_PRIOR_AVERAGE_EXAMPLES="${RERANK_PRIOR_AVERAGE_EXAMPLES:-0}"
+RERANK_PRIOR_AVERAGE_SWEEP="${RERANK_PRIOR_AVERAGE_SWEEP:-false}"
 RERANK_PRIOR_EXAMPLE_MAX_TOKENS="${RERANK_PRIOR_EXAMPLE_MAX_TOKENS:-0}"
 RERANK_PRIOR_SEED="${RERANK_PRIOR_SEED:-42}"
 RERANK_PRIOR_CACHE_DIR="${RERANK_PRIOR_CACHE_DIR:-${PROJECT}/cache/rerank_prior}"
@@ -154,6 +156,9 @@ RERANK_PRIOR_IMAGE_BATCH_SIZE="${RERANK_PRIOR_IMAGE_BATCH_SIZE:-1}"
 RERANK_PRIOR_IMAGE_SEED="${RERANK_PRIOR_IMAGE_SEED:-42}"
 RERANK_PRIOR_IMAGE_NEGATIVE_PROMPT="${RERANK_PRIOR_IMAGE_NEGATIVE_PROMPT-}"
 RERANK_PRIOR_IMAGE_PROMPT_TEMPLATE="${RERANK_PRIOR_IMAGE_PROMPT_TEMPLATE:-{caption}}"
+# true includes up to four real dataset questions in it2t question generation;
+# false uses only the inferred dataset-style statistics.
+RERANK_PRIOR_QUESTION_USE_DEMONSTRATIONS="${RERANK_PRIOR_QUESTION_USE_DEMONSTRATIONS:-true}"
 RERANK_PRIOR_GENERATED_CACHE_DIR="${RERANK_PRIOR_GENERATED_CACHE_DIR:-${PROJECT}/cache/generated_image_prior}"
 
 ranker_family_directory() {
@@ -391,6 +396,24 @@ case "$requested_selection_mode" in
 esac
 
 extra=()
+question_demonstration_args=()
+case "${RERANK_PRIOR_QUESTION_USE_DEMONSTRATIONS,,}" in
+    true|1|yes)
+        question_demonstration_args=(--rerank-prior-question-use-demonstrations)
+        ;;
+    false|0|no)
+        question_demonstration_args=(--no-rerank-prior-question-use-demonstrations)
+        ;;
+    *)
+        echo "RERANK_PRIOR_QUESTION_USE_DEMONSTRATIONS must be true or false." >&2
+        exit 2
+        ;;
+esac
+case "${RERANK_PRIOR_AVERAGE_SWEEP,,}" in
+    true|1|yes) extra+=(--rerank-prior-average-sweep) ;;
+    false|0|no) ;;
+    *) echo "RERANK_PRIOR_AVERAGE_SWEEP must be true or false." >&2; exit 2 ;;
+esac
 rerank=false
 case "${STOP_AFTER_STAGE2,,}" in
     true|1|yes) extra+=(--stop-after-stage2) ;;
@@ -497,6 +520,7 @@ common_args=(
     --rerank-prior-mode "$RERANK_PRIOR_MODE"
     --rerank-prior-example-mode "$RERANK_PRIOR_EXAMPLE_MODE"
     --rerank-prior-examples "$RERANK_PRIOR_EXAMPLES"
+    --rerank-prior-average-examples "$RERANK_PRIOR_AVERAGE_EXAMPLES"
     --rerank-prior-example-max-tokens "$RERANK_PRIOR_EXAMPLE_MAX_TOKENS"
     --rerank-prior-seed "$RERANK_PRIOR_SEED"
     --rerank-prior-cache-dir "$RERANK_PRIOR_CACHE_DIR"
@@ -512,6 +536,7 @@ common_args=(
     --rerank-prior-image-seed "$RERANK_PRIOR_IMAGE_SEED"
     --rerank-prior-image-negative-prompt "$RERANK_PRIOR_IMAGE_NEGATIVE_PROMPT"
     --rerank-prior-image-prompt-template "$RERANK_PRIOR_IMAGE_PROMPT_TEMPLATE"
+    "${question_demonstration_args[@]}"
     --rerank-prior-generated-cache-dir "$RERANK_PRIOR_GENERATED_CACHE_DIR"
     --retrieval-batch-size "${RETRIEVAL_BATCH_SIZE:-1}" --device "${DEVICE:-cuda}"
     --llava-image-mode "$LLAVA_IMAGE_MODE"

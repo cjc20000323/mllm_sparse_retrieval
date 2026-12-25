@@ -87,6 +87,8 @@ RERANK_PRIOR_MODE="${RERANK_PRIOR_MODE:-text_only}"
 # RERANK_PRIOR_EXAMPLES applies only to fixed mode.
 RERANK_PRIOR_EXAMPLE_MODE="${RERANK_PRIOR_EXAMPLE_MODE:-fixed}"
 RERANK_PRIOR_EXAMPLES="${RERANK_PRIOR_EXAMPLES:-2}"
+RERANK_PRIOR_AVERAGE_EXAMPLES="${RERANK_PRIOR_AVERAGE_EXAMPLES:-0}"
+RERANK_PRIOR_AVERAGE_SWEEP="${RERANK_PRIOR_AVERAGE_SWEEP:-false}"
 RERANK_PRIOR_EXAMPLE_MAX_TOKENS="${RERANK_PRIOR_EXAMPLE_MAX_TOKENS:-0}"
 RERANK_PRIOR_SEED="${RERANK_PRIOR_SEED:-42}"
 RERANK_PRIOR_CACHE_DIR="${RERANK_PRIOR_CACHE_DIR:-${PROJECT}/cache/rerank_prior}"
@@ -259,6 +261,11 @@ case "$requested_selection_mode" in
 esac
 
 extra=()
+case "${RERANK_PRIOR_AVERAGE_SWEEP,,}" in
+    true|1|yes) extra+=(--rerank-prior-average-sweep) ;;
+    false|0|no) ;;
+    *) echo "RERANK_PRIOR_AVERAGE_SWEEP must be true or false." >&2; exit 2 ;;
+esac
 rerank=false
 case "${STOP_AFTER_STAGE2,,}" in
     true|1|yes) extra+=(--stop-after-stage2) ;;
@@ -345,6 +352,7 @@ common_args=(
     --rerank-prior-mode "$RERANK_PRIOR_MODE"
     --rerank-prior-example-mode "$RERANK_PRIOR_EXAMPLE_MODE"
     --rerank-prior-examples "$RERANK_PRIOR_EXAMPLES"
+    --rerank-prior-average-examples "$RERANK_PRIOR_AVERAGE_EXAMPLES"
     --rerank-prior-example-max-tokens "$RERANK_PRIOR_EXAMPLE_MAX_TOKENS"
     --rerank-prior-seed "$RERANK_PRIOR_SEED"
     --rerank-prior-cache-dir "$RERANK_PRIOR_CACHE_DIR"
