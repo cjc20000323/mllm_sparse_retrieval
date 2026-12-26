@@ -11,8 +11,10 @@ from generated_image_prior import (
     ImageGenerationConfig,
     build_question_prompt,
     build_question_style_profile,
+    detect_image_model_kind,
     generate_image_pool,
     generate_it2t_questions,
+    resolve_image_generation_settings,
     sample_corpus_text_records,
     validate_generated_question,
 )
@@ -199,6 +201,75 @@ class GeneratedImagePoolTests(unittest.TestCase):
             r"images 3/3: complete "
             r"\(generated=2, cached=1, elapsed=",
         )
+
+
+class ImageModelProfileTests(unittest.TestCase):
+    def test_auto_detects_realvisxl_sdxl_and_zimage_turbo(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            sdxl = root / "stable-diffusion-xl-base-1.0"
+            realvis = root / "RealVisXL_V5.0"
+            zimage = root / "Z-Image-Turbo"
+            for path in (sdxl, realvis, zimage):
+                path.mkdir()
+            (sdxl / "model_index.json").write_text(
+                '{"_class_name": "StableDiffusionXLPipeline"}',
+                encoding="utf-8",
+            )
+            (realvis / "model_index.json").write_text(
+                '{"_class_name": "StableDiffusionXLPipeline"}',
+                encoding="utf-8",
+            )
+            (zimage / "model_index.json").write_text(
+                '{"_class_name": "ZImagePipeline"}',
+                encoding="utf-8",
+            )
+            self.assertEqual(detect_image_model_kind(sdxl), "sdxl")
+            self.assertEqual(detect_image_model_kind(realvis), "realvisxl")
+            self.assertEqual(detect_image_model_kind(zimage), "zimage_turbo")
+
+            _, sdxl_settings = resolve_image_generation_settings(sdxl)
+            _, realvis_settings = resolve_image_generation_settings(realvis)
+            _, zimage_settings = resolve_image_generation_settings(zimage)
+        self.assertEqual(sdxl_settings, {
+            "model_kind": "sdxl",
+            "dtype": "float16",
+            "variant": "fp16",
+            "steps": 25,
+            "guidance_scale": 7.0,
+        })
+        self.assertEqual(realvis_settings, {
+            "model_kind": "realvisxl",
+            "dtype": "float16",
+            "variant": "fp16",
+            "steps": 32,
+            "guidance_scale": 5.5,
+        })
+        self.assertEqual(zimage_settings, {
+            "model_kind": "zimage_turbo",
+            "dtype": "bfloat16",
+            "variant": None,
+            "steps": 9,
+            "guidance_scale": 0.0,
+        })
+
+    def test_profile_defaults_can_be_explicitly_overridden(self):
+        profile, settings = resolve_image_generation_settings(
+            Path("Z-Image-Turbo"),
+            model_kind="zimage_turbo",
+            dtype="float32",
+            variant="",
+            steps=15,
+            guidance_scale=2.5,
+        )
+        self.assertEqual(profile.pipeline_class, "ZImagePipeline")
+        self.assertEqual(settings, {
+            "model_kind": "zimage_turbo",
+            "dtype": "float32",
+            "variant": None,
+            "steps": 15,
+            "guidance_scale": 2.5,
+        })
 
 
 class It2tQuestionTests(unittest.TestCase):
@@ -492,6 +563,7 @@ class GeneratedPriorShellTests(unittest.TestCase):
             "USE_VIEW_PMI",
             "generated_image_precomputed",
             "RERANK_PRIOR_IMAGE_MODEL_PATHS",
+            "RERANK_PRIOR_IMAGE_MODEL_KIND",
             "RERANK_PRIOR_EXAMPLES",
             "RERANK_PRIOR_AVERAGE_EXAMPLES",
             "RERANK_PRIOR_AVERAGE_SWEEP",
@@ -500,12 +572,45 @@ class GeneratedPriorShellTests(unittest.TestCase):
             '*" coco "*|*" flickr "*',
             "three_stage_retrieval_pipeline_multiview_npu_generated_image_prior.py",
             "--rerank-prior-average-sweep",
+            "--rerank-prior-image-model-kind",
             "--no-rerank-prior-question-use-demonstrations",
         ):
             self.assertIn(required, script)
         self.assertNotIn("--rerank-prior-source ", script)
         self.assertNotIn("--rerank-prior-source-limit", script)
         self.assertNotIn("RERANK_PRIOR_SOURCE_LIMIT", script)
+        self.assertIn(
+            'RERANK_PRIOR_IMAGE_MODEL_KIND="${RERANK_PRIOR_IMAGE_MODEL_KIND:-auto}"',
+            script,
+        )
+        self.assertIn(
+            'RERANK_PRIOR_IMAGE_DTYPE="${RERANK_PRIOR_IMAGE_DTYPE:-auto}"',
+            script,
+        )
+        self.assertIn(
+            'RERANK_PRIOR_IMAGE_VARIANT="${RERANK_PRIOR_IMAGE_VARIANT-auto}"',
+            script,
+        )
+        self.assertIn(
+            'RERANK_PRIOR_IMAGE_STEPS="${RERANK_PRIOR_IMAGE_STEPS:-auto}"',
+            script,
+        )
+        self.assertIn(
+            "_DEFAULT_RERANK_PRIOR_IMAGE_PROMPT_TEMPLATE='RAW candid "
+            "documentary photograph of the following scene: {caption}.",
+            script,
+        )
+        self.assertIn(
+            "_DEFAULT_RERANK_PRIOR_IMAGE_NEGATIVE_PROMPT='illustration, "
+            "painting, drawing, cartoon, anime, comic, 3D render, CGI,",
+            script,
+        )
+        self.assertIn(
+            'RERANK_PRIOR_IMAGE_PROMPT_TEMPLATE='
+            '"${RERANK_PRIOR_IMAGE_PROMPT_TEMPLATE:-'
+            '$_DEFAULT_RERANK_PRIOR_IMAGE_PROMPT_TEMPLATE}"',
+            script,
+        )
         self.assertIn(
             '${DEPLOYMENT_ROOT}/checkpoints/stable-diffusion-xl-base-1.0',
             script,

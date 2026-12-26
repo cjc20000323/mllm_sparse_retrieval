@@ -54,6 +54,15 @@ esac
     echo "MASTER_PORT must be an integer between 1 and 65535." >&2
     exit 2
 }
+# Corpus halves are unbalanced, so one rank can reach the next collective
+# minutes before the other. HCCL's link-setup timeout is 120s by default and
+# aborts the earlier rank; the process-group timeout does not cover link setup.
+HCCL_CONNECT_TIMEOUT="${HCCL_CONNECT_TIMEOUT:-3600}"
+[[ "${HCCL_CONNECT_TIMEOUT}" =~ ^[1-9][0-9]*$ ]] || {
+    echo "HCCL_CONNECT_TIMEOUT must be a positive integer." >&2
+    exit 2
+}
+export HCCL_CONNECT_TIMEOUT
 # ASCEND_RT_VISIBLE_DEVICES is authoritative on Ascend. When it is absent, map
 # the original launcher's CUDA_VISIBLE_DEVICES value to the Ascend variable so
 # existing single- and batch-run commands select the same logical devices.

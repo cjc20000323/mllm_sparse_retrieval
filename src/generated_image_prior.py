@@ -34,6 +34,16 @@ GENERATED_PRIOR_MODES = (
 IMAGE_ARTIFACT_VERSION = 1
 QUESTION_ARTIFACT_VERSION = 1
 QUESTION_PROMPT_VERSION = 2
+IMAGE_MODEL_KIND_AUTO = "auto"
+IMAGE_MODEL_KIND_SDXL = "sdxl"
+IMAGE_MODEL_KIND_REALVISXL = "realvisxl"
+IMAGE_MODEL_KIND_ZIMAGE_TURBO = "zimage_turbo"
+IMAGE_MODEL_KINDS = (
+    IMAGE_MODEL_KIND_AUTO,
+    IMAGE_MODEL_KIND_SDXL,
+    IMAGE_MODEL_KIND_REALVISXL,
+    IMAGE_MODEL_KIND_ZIMAGE_TURBO,
+)
 
 
 def _json(value: Any) -> str:
@@ -145,6 +155,124 @@ def sample_corpus_text_records(
 
 
 @dataclass(frozen=True)
+class ImageGenerationProfile:
+    kind: str
+    pipeline_class: str
+    dtype: str
+    variant: str | None
+    steps: int
+    guidance_scale: float
+
+
+IMAGE_GENERATION_PROFILES = {
+    IMAGE_MODEL_KIND_SDXL: ImageGenerationProfile(
+        kind=IMAGE_MODEL_KIND_SDXL,
+        pipeline_class="StableDiffusionXLPipeline",
+        dtype="float16",
+        variant="fp16",
+        steps=25,
+        guidance_scale=7.0,
+    ),
+    IMAGE_MODEL_KIND_REALVISXL: ImageGenerationProfile(
+        kind=IMAGE_MODEL_KIND_REALVISXL,
+        pipeline_class="StableDiffusionXLPipeline",
+        dtype="float16",
+        variant="fp16",
+        steps=32,
+        guidance_scale=5.5,
+    ),
+    IMAGE_MODEL_KIND_ZIMAGE_TURBO: ImageGenerationProfile(
+        kind=IMAGE_MODEL_KIND_ZIMAGE_TURBO,
+        pipeline_class="ZImagePipeline",
+        dtype="bfloat16",
+        variant=None,
+        steps=9,
+        guidance_scale=0.0,
+    ),
+}
+
+
+def _model_index_class_name(model_path: str | Path) -> str | None:
+    path = Path(model_path).expanduser().resolve()
+    if not path.is_dir():
+        return None
+    index_path = path / "model_index.json"
+    if not index_path.is_file():
+        return None
+    try:
+        payload = json.loads(index_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    value = payload.get("_class_name")
+    return str(value) if value else None
+
+
+def detect_image_model_kind(
+    model_path: str | Path,
+    configured_kind: str | None = IMAGE_MODEL_KIND_AUTO,
+) -> str:
+    kind = str(configured_kind or IMAGE_MODEL_KIND_AUTO).strip().lower()
+    if kind != IMAGE_MODEL_KIND_AUTO:
+        if kind not in IMAGE_GENERATION_PROFILES:
+            raise ValueError(
+                f"Unsupported generated-prior image model kind: {configured_kind!r}; "
+                f"choose from {', '.join(IMAGE_MODEL_KINDS)}"
+            )
+        return kind
+
+    pipeline_class = _model_index_class_name(model_path)
+    raw_path = Path(model_path).expanduser()
+    path_names = {
+        raw_path.name.casefold(),
+        raw_path.resolve().name.casefold(),
+    }
+    if pipeline_class == "ZImagePipeline" or any(
+        "z-image-turbo" in name for name in path_names
+    ):
+        return IMAGE_MODEL_KIND_ZIMAGE_TURBO
+    if any("realvis" in name for name in path_names):
+        return IMAGE_MODEL_KIND_REALVISXL
+    return IMAGE_MODEL_KIND_SDXL
+
+
+def resolve_image_generation_settings(
+    model_path: str | Path,
+    *,
+    model_kind: str | None = IMAGE_MODEL_KIND_AUTO,
+    dtype: str | None = "auto",
+    variant: str | None = "auto",
+    steps: int | str | None = None,
+    guidance_scale: float | str | None = None,
+) -> tuple[ImageGenerationProfile, dict[str, Any]]:
+    resolved_kind = detect_image_model_kind(model_path, model_kind)
+    profile = IMAGE_GENERATION_PROFILES[resolved_kind]
+    dtype_value = profile.dtype if dtype in (None, "auto") else str(dtype)
+    if variant in (None, "auto"):
+        variant_value = profile.variant
+    elif variant == "":
+        variant_value = None
+    else:
+        variant_value = str(variant)
+    steps_value = (
+        profile.steps
+        if steps in (None, "auto")
+        else int(steps)
+    )
+    guidance_value = (
+        profile.guidance_scale
+        if guidance_scale in (None, "auto")
+        else float(guidance_scale)
+    )
+    return profile, {
+        "model_kind": resolved_kind,
+        "dtype": dtype_value,
+        "variant": variant_value,
+        "steps": steps_value,
+        "guidance_scale": guidance_value,
+    }
+
+
+@dataclass(frozen=True)
 class ImageGenerationConfig:
     width: int
     height: int
@@ -241,7 +369,20 @@ class DiffusersImageGenerator:
         }
         if self.config.variant:
             kwargs["variant"] = self.config.variant
-        signature = inspect.signature(AutoPipelineForText2Image.from_pretrained)
+        pipeline_class_name = _model_index_class_name(self.model_path)
+        if pipeline_class_name == "StableDiffusionXLPipeline":
+            from diffusers import StableDiffusionXLPipeline
+
+            pipeline_class = StableDiffusionXLPipeline
+        elif pipeline_class_name == "ZImagePipeline":
+            from diffusers import ZImagePipeline
+
+            pipeline_class = ZImagePipeline
+            # Keep Z-Image's documented non-meta loading path for NPU stability.
+            kwargs["low_cpu_mem_usage"] = False
+        else:
+            pipeline_class = AutoPipelineForText2Image
+        signature = inspect.signature(pipeline_class.from_pretrained)
         if "dtype" in signature.parameters or any(
             parameter.kind is inspect.Parameter.VAR_KEYWORD
             for parameter in signature.parameters.values()
@@ -249,7 +390,7 @@ class DiffusersImageGenerator:
             kwargs["dtype"] = dtype
         else:
             kwargs["torch_dtype"] = dtype
-        pipe = AutoPipelineForText2Image.from_pretrained(str(self.model_path), **kwargs)
+        pipe = pipeline_class.from_pretrained(str(self.model_path), **kwargs)
         pipe = pipe.to(self.config.device)
         pipe.set_progress_bar_config(disable=True)
         self._torch = torch

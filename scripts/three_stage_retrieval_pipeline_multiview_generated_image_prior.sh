@@ -145,17 +145,23 @@ RERANK_PRIOR_CACHE_DIR="${RERANK_PRIOR_CACHE_DIR:-${PROJECT}/cache/rerank_prior}
 # controls the number of generated image examples in every prior.
 RERANK_PRIOR_IMAGE_MODEL_PATH="${RERANK_PRIOR_IMAGE_MODEL_PATH:-/root/gpufree-share/checkpoints/stable-diffusion-xl-base-1.0}"
 RERANK_PRIOR_IMAGE_MODEL_PATHS="${RERANK_PRIOR_IMAGE_MODEL_PATHS-}"
+# auto detects StableDiffusionXLPipeline (SDXL/RealVisXL) and ZImagePipeline.
+# Supported explicit values: auto / sdxl / realvisxl / zimage_turbo.
+RERANK_PRIOR_IMAGE_MODEL_KIND="${RERANK_PRIOR_IMAGE_MODEL_KIND:-auto}"
 RERANK_PRIOR_IMAGE_DEVICE="${RERANK_PRIOR_IMAGE_DEVICE:-${DEVICE:-cuda}}"
-RERANK_PRIOR_IMAGE_DTYPE="${RERANK_PRIOR_IMAGE_DTYPE:-float16}"
-RERANK_PRIOR_IMAGE_VARIANT="${RERANK_PRIOR_IMAGE_VARIANT-fp16}"
+RERANK_PRIOR_IMAGE_DTYPE="${RERANK_PRIOR_IMAGE_DTYPE:-auto}"
+# Unset selects the model profile; an explicit empty value disables a variant.
+RERANK_PRIOR_IMAGE_VARIANT="${RERANK_PRIOR_IMAGE_VARIANT-auto}"
 RERANK_PRIOR_IMAGE_WIDTH="${RERANK_PRIOR_IMAGE_WIDTH:-1024}"
 RERANK_PRIOR_IMAGE_HEIGHT="${RERANK_PRIOR_IMAGE_HEIGHT:-1024}"
-RERANK_PRIOR_IMAGE_STEPS="${RERANK_PRIOR_IMAGE_STEPS:-25}"
-RERANK_PRIOR_IMAGE_GUIDANCE_SCALE="${RERANK_PRIOR_IMAGE_GUIDANCE_SCALE:-7.0}"
+RERANK_PRIOR_IMAGE_STEPS="${RERANK_PRIOR_IMAGE_STEPS:-auto}"
+RERANK_PRIOR_IMAGE_GUIDANCE_SCALE="${RERANK_PRIOR_IMAGE_GUIDANCE_SCALE:-auto}"
 RERANK_PRIOR_IMAGE_BATCH_SIZE="${RERANK_PRIOR_IMAGE_BATCH_SIZE:-1}"
 RERANK_PRIOR_IMAGE_SEED="${RERANK_PRIOR_IMAGE_SEED:-42}"
-RERANK_PRIOR_IMAGE_NEGATIVE_PROMPT="${RERANK_PRIOR_IMAGE_NEGATIVE_PROMPT-}"
-RERANK_PRIOR_IMAGE_PROMPT_TEMPLATE="${RERANK_PRIOR_IMAGE_PROMPT_TEMPLATE:-{caption}}"
+_DEFAULT_RERANK_PRIOR_IMAGE_NEGATIVE_PROMPT='illustration, painting, drawing, cartoon, anime, comic, 3D render, CGI, digital art, concept art, stylized, plastic skin, airbrushed, oversaturated, blurry, jpeg artifacts, text, watermark, logo'
+_DEFAULT_RERANK_PRIOR_IMAGE_PROMPT_TEMPLATE='RAW candid documentary photograph of the following scene: {caption}. Natural lighting, realistic surface and material textures, true-to-life colors, 35mm lens, subtle film grain, sharp focus.'
+RERANK_PRIOR_IMAGE_NEGATIVE_PROMPT="${RERANK_PRIOR_IMAGE_NEGATIVE_PROMPT-$_DEFAULT_RERANK_PRIOR_IMAGE_NEGATIVE_PROMPT}"
+RERANK_PRIOR_IMAGE_PROMPT_TEMPLATE="${RERANK_PRIOR_IMAGE_PROMPT_TEMPLATE:-$_DEFAULT_RERANK_PRIOR_IMAGE_PROMPT_TEMPLATE}"
 # true includes up to four real dataset questions in it2t question generation;
 # false uses only the inferred dataset-style statistics.
 RERANK_PRIOR_QUESTION_USE_DEMONSTRATIONS="${RERANK_PRIOR_QUESTION_USE_DEMONSTRATIONS:-true}"
@@ -525,6 +531,7 @@ common_args=(
     --rerank-prior-seed "$RERANK_PRIOR_SEED"
     --rerank-prior-cache-dir "$RERANK_PRIOR_CACHE_DIR"
     "${generator_model_args[@]}"
+    --rerank-prior-image-model-kind "$RERANK_PRIOR_IMAGE_MODEL_KIND"
     --rerank-prior-image-device "$RERANK_PRIOR_IMAGE_DEVICE"
     --rerank-prior-image-dtype "$RERANK_PRIOR_IMAGE_DTYPE"
     --rerank-prior-image-variant "$RERANK_PRIOR_IMAGE_VARIANT"

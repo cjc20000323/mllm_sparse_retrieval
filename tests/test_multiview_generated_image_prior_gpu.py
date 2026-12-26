@@ -14,6 +14,97 @@ import three_stage_retrieval_pipeline_multiview_generated_image_prior as gpu_mul
 
 
 class GeneratedPriorGpuEntryTests(unittest.TestCase):
+    def test_entrypoint_resolves_model_profiles_and_allows_overrides(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            zimage = root / "Z-Image-Turbo"
+            realvis = root / "RealVisXL_V5.0"
+            zimage.mkdir()
+            realvis.mkdir()
+            (zimage / "model_index.json").write_text(
+                '{"_class_name": "ZImagePipeline"}',
+                encoding="utf-8",
+            )
+            (realvis / "model_index.json").write_text(
+                '{"_class_name": "StableDiffusionXLPipeline"}',
+                encoding="utf-8",
+            )
+            common = ["--rerank-prior-mode", "generated_image_precomputed"]
+            zargs = gpu_multiview.arguments([
+                *common,
+                "--rerank-prior-image-model-name-or-path",
+                str(zimage),
+            ])
+            rargs = gpu_multiview.arguments([
+                *common,
+                "--rerank-prior-image-model-name-or-path",
+                str(realvis),
+            ])
+            overridden = gpu_multiview.arguments([
+                *common,
+                "--rerank-prior-image-model-name-or-path",
+                str(zimage),
+                "--rerank-prior-image-dtype",
+                "float32",
+                "--rerank-prior-image-variant",
+                "custom",
+                "--rerank-prior-image-steps",
+                "15",
+                "--rerank-prior-image-guidance-scale",
+                "2.5",
+            ])
+            multi = gpu_multiview.generated_image_model_namespaces(
+                gpu_multiview.arguments([
+                    *common,
+                    "--rerank-prior-image-model-name-or-paths",
+                    str(zimage),
+                    str(realvis),
+                ])
+            )
+        self.assertEqual(
+            (
+                zargs.rerank_prior_image_dtype,
+                zargs.rerank_prior_image_variant,
+                zargs.rerank_prior_image_steps,
+                zargs.rerank_prior_image_guidance_scale,
+            ),
+            ("bfloat16", None, 9, 0.0),
+        )
+        self.assertEqual(
+            (
+                rargs.rerank_prior_image_dtype,
+                rargs.rerank_prior_image_variant,
+                rargs.rerank_prior_image_steps,
+                rargs.rerank_prior_image_guidance_scale,
+            ),
+            ("float16", "fp16", 32, 5.5),
+        )
+        self.assertEqual(
+            (
+                overridden.rerank_prior_image_dtype,
+                overridden.rerank_prior_image_variant,
+                overridden.rerank_prior_image_steps,
+                overridden.rerank_prior_image_guidance_scale,
+            ),
+            ("float32", "custom", 15, 2.5),
+        )
+        self.assertEqual(
+            [
+                (
+                    Path(item.rerank_prior_image_model_name_or_path).name,
+                    item.rerank_prior_image_dtype,
+                    item.rerank_prior_image_variant,
+                    item.rerank_prior_image_steps,
+                    item.rerank_prior_image_guidance_scale,
+                )
+                for item in multi
+            ],
+            [
+                ("Z-Image-Turbo", "bfloat16", None, 9, 0.0),
+                ("RealVisXL_V5.0", "float16", "fp16", 32, 5.5),
+            ],
+        )
+
     def test_question_demonstrations_flag_defaults_true_and_can_be_disabled(self):
         default = gpu_multiview.arguments([])
         enabled = gpu_multiview.arguments([
@@ -135,6 +226,7 @@ class GeneratedPriorGpuEntryTests(unittest.TestCase):
             "USE_VIEW_PMI",
             "generated_image_precomputed",
             "RERANK_PRIOR_IMAGE_MODEL_PATHS",
+            "RERANK_PRIOR_IMAGE_MODEL_KIND",
             "RERANK_PRIOR_EXAMPLES",
             "RERANK_PRIOR_QUESTION_USE_DEMONSTRATIONS",
             "forced_single_query_args",
@@ -142,6 +234,7 @@ class GeneratedPriorGpuEntryTests(unittest.TestCase):
             "three_stage_retrieval_pipeline_multiview_generated_image_prior.py",
             "/root/gpufree-share/checkpoints/stable-diffusion-xl-base-1.0",
             "--no-rerank-prior-question-use-demonstrations",
+            "--rerank-prior-image-model-kind",
         ):
             self.assertIn(required, script)
 
@@ -156,6 +249,19 @@ class GeneratedPriorGpuEntryTests(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, python_entry)
             self.assertNotIn(forbidden, script)
+
+        for required_default in (
+            'RERANK_PRIOR_IMAGE_MODEL_KIND="${RERANK_PRIOR_IMAGE_MODEL_KIND:-auto}"',
+            'RERANK_PRIOR_IMAGE_DTYPE="${RERANK_PRIOR_IMAGE_DTYPE:-auto}"',
+            'RERANK_PRIOR_IMAGE_VARIANT="${RERANK_PRIOR_IMAGE_VARIANT-auto}"',
+            'RERANK_PRIOR_IMAGE_STEPS="${RERANK_PRIOR_IMAGE_STEPS:-auto}"',
+            'RERANK_PRIOR_IMAGE_GUIDANCE_SCALE="${RERANK_PRIOR_IMAGE_GUIDANCE_SCALE:-auto}"',
+            "_DEFAULT_RERANK_PRIOR_IMAGE_PROMPT_TEMPLATE='RAW candid "
+            "documentary photograph of the following scene: {caption}.",
+            "_DEFAULT_RERANK_PRIOR_IMAGE_NEGATIVE_PROMPT='illustration, "
+            "painting, drawing, cartoon, anime, comic, 3D render, CGI,",
+        ):
+            self.assertIn(required_default, script)
 
         self.assertNotIn(
             "three_stage_retrieval_pipeline_multiview_npu_generated_image_prior.py",

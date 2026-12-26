@@ -34,11 +34,13 @@ from generated_image_prior import (
     GENERATED_PRIOR_MODES,
     GENERATED_PRIOR_ONLINE,
     GENERATED_PRIOR_PRECOMPUTED,
+    IMAGE_MODEL_KINDS,
     ImageGenerationConfig,
     build_question_style_profile,
     checkpoint_identity as generated_checkpoint_identity,
     generate_image_pool,
     generate_it2t_questions,
+    resolve_image_generation_settings,
     sample_corpus_text_records,
 )
 from rerank_prior_cache import (
@@ -58,6 +60,16 @@ GENERATED_RERANK_PRIOR_MODES = (
     PRIOR_MODE_TEXT_ONLY,
     *GENERATED_PRIOR_MODES,
 )
+_REQUESTED_IMAGE_SETTINGS_ATTR = "_rerank_prior_image_requested_settings"
+_RESOLVED_IMAGE_KIND_ATTR = "_rerank_prior_image_resolved_kind"
+
+
+def _auto_or_int(value):
+    return None if str(value).strip().lower() == "auto" else int(value)
+
+
+def _auto_or_float(value):
+    return None if str(value).strip().lower() == "auto" else float(value)
 
 
 def shared_prior_mode(value: str) -> str:
@@ -217,17 +229,52 @@ def generated_image_model_names(args) -> tuple[str, ...]:
     return models
 
 
+def capture_requested_image_generation_settings(args) -> dict[str, Any]:
+    requested = getattr(args, _REQUESTED_IMAGE_SETTINGS_ATTR, None)
+    if requested is None:
+        requested = {
+            "model_kind": getattr(args, "rerank_prior_image_model_kind", "auto"),
+            "dtype": getattr(args, "rerank_prior_image_dtype", "auto"),
+            "variant": getattr(args, "rerank_prior_image_variant", "auto"),
+            "steps": getattr(args, "rerank_prior_image_steps", None),
+            "guidance_scale": getattr(
+                args, "rerank_prior_image_guidance_scale", None
+            ),
+        }
+        setattr(args, _REQUESTED_IMAGE_SETTINGS_ATTR, requested)
+    return requested
+
+
+def apply_generated_image_model_profile(args, model_path) -> None:
+    requested = capture_requested_image_generation_settings(args)
+    profile, settings = resolve_image_generation_settings(
+        model_path,
+        model_kind=requested["model_kind"],
+        dtype=requested["dtype"],
+        variant=requested["variant"],
+        steps=requested["steps"],
+        guidance_scale=requested["guidance_scale"],
+    )
+    args.rerank_prior_image_dtype = settings["dtype"]
+    args.rerank_prior_image_variant = settings["variant"]
+    args.rerank_prior_image_steps = settings["steps"]
+    args.rerank_prior_image_guidance_scale = settings["guidance_scale"]
+    setattr(args, _RESOLVED_IMAGE_KIND_ATTR, profile.kind)
+
+
 def generated_image_model_namespaces(args) -> list[argparse.Namespace]:
     models = generated_image_model_names(args)
     if len(models) == 1:
         args.rerank_prior_image_model_name_or_path = models[0]
         args.rerank_prior_image_model_name_or_paths = models
+        apply_generated_image_model_profile(args, models[0])
         return [args]
     result = []
     for model in models:
         invocation = copy.deepcopy(args)
         invocation.rerank_prior_image_model_name_or_path = model
         invocation.rerank_prior_image_model_name_or_paths = (model,)
+        apply_generated_image_model_profile(invocation, model)
         result.append(invocation)
     return result
 
@@ -272,6 +319,9 @@ def multi_scorer_configuration(args, *, include_rankers=True) -> dict[str, Any]:
         "local_rank", "recover_stage2",
         "stage2_scorer", "stage2_scorers",
         "ranker_model_name_or_path", "ranker_model_name_or_paths",
+        _REQUESTED_IMAGE_SETTINGS_ATTR,
+        _RESOLVED_IMAGE_KIND_ATTR,
+        "rerank_prior_image_model_kind",
     }
     if not getattr(args, "view_probability_mass_include_crossing", False):
         # Preserve historical comparison output paths when the option is off.
@@ -516,17 +566,30 @@ def arguments(argv=None):
         nargs="+",
         help="one or more local Diffusers text-to-image model directories",
     )
+    parser.add_argument(
+        "--rerank-prior-image-model-kind",
+        choices=IMAGE_MODEL_KINDS,
+        default="auto",
+        help=(
+            "generation profile; auto detects SDXL/RealVisXL and Z-Image-Turbo "
+            "from model_index.json"
+        ),
+    )
     parser.add_argument("--rerank-prior-image-device", default=None)
     parser.add_argument(
         "--rerank-prior-image-dtype",
-        choices=("float16", "bfloat16", "float32"),
-        default="float16",
+        choices=("auto", "float16", "bfloat16", "float32"),
+        default="auto",
     )
-    parser.add_argument("--rerank-prior-image-variant", default=None)
+    parser.add_argument("--rerank-prior-image-variant", default="auto")
     parser.add_argument("--rerank-prior-image-width", type=int, default=1024)
     parser.add_argument("--rerank-prior-image-height", type=int, default=1024)
-    parser.add_argument("--rerank-prior-image-steps", type=int, default=25)
-    parser.add_argument("--rerank-prior-image-guidance-scale", type=float, default=7.0)
+    parser.add_argument("--rerank-prior-image-steps", type=_auto_or_int, default=None)
+    parser.add_argument(
+        "--rerank-prior-image-guidance-scale",
+        type=_auto_or_float,
+        default=None,
+    )
     parser.add_argument("--rerank-prior-image-batch-size", type=int, default=1)
     parser.add_argument("--rerank-prior-image-seed", type=int, default=42)
     parser.add_argument("--rerank-prior-image-negative-prompt", default="")
@@ -709,12 +772,16 @@ def arguments(argv=None):
             args.rerank_prior_image_device = (
                 args.rerank_prior_image_device or args.device
             )
-            args.rerank_prior_image_variant = (
-                args.rerank_prior_image_variant or None
-            )
             args.rerank_prior_generated_cache_dir = (
                 args.rerank_prior_generated_cache_dir.expanduser().resolve()
             )
+            capture_requested_image_generation_settings(args)
+            try:
+                apply_generated_image_model_profile(
+                    args, args.rerank_prior_image_model_name_or_path
+                )
+            except (TypeError, ValueError) as exc:
+                parser.error(str(exc))
             try:
                 ImageGenerationConfig(
                     width=args.rerank_prior_image_width,
@@ -2915,7 +2982,10 @@ def _run_generated_stage3(
         print(
             f"[generated-image-prior] dataset={args.dataset_name} "
             f"model={Path(args.rerank_prior_image_model_name_or_path).name} "
-            f"count={len(pool)} size={generation.get('width')}x{generation.get('height')}",
+            f"kind={getattr(args, _RESOLVED_IMAGE_KIND_ATTR, 'sdxl')} "
+            f"count={len(pool)} size={generation.get('width')}x{generation.get('height')} "
+            f"dtype={generation.get('dtype')} steps={generation.get('steps')} "
+            f"guidance={generation.get('guidance_scale')}",
             flush=True,
         )
 

@@ -1,0 +1,3 @@
+dataset,split,model_family,model_checkpoint,ranker_checkpoint,rerank_mode,stage,variant,R@1,R@5,R@10,R@20,result_dir
+flickr,test,llava_llama,llava-hf-llama3-llava-next-8b-hf,llava-hf-llama3-llava-next-8b-hf,text_only,stage3,what_caption_generation,0.743,0.962,0.974,0.979,three_stage_multiview_results/flickr/test/11ac978b207c5d74
+flickr,test,llava_mistral,llava-hf-llava-v1.6-mistral-7b-hf,llava-hf-llava-v1.6-mistral-7b-hf,text_only,stage3,what_caption_generation,0.785,0.97,0.982,0.983,three_stage_multiview_results/flickr/test/051bd36a84c1c412
